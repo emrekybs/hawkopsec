@@ -17,6 +17,7 @@ package-relative imports on purpose so it can be executed directly by path
 under pkexec, where the user's site-packages are not on sys.path.
 """
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -73,6 +74,12 @@ def install(pkg, exec_path):
         f.write(desk)
     os.chmod(DESKTOP, 0o644)
     _install(os.path.join(d, "hawkopsec-uninstall.desktop"), UN_DESKTOP, 0o644)
+
+    # an update must also reach protections that are active right now
+    try:
+        with open("/var/lib/hawkopsec/state.json") as f:
+            if json.load(f).get("ipv6_off"): _quiet([HELPER, "ipv6-off"])
+    except (OSError, ValueError): pass
 
     _quiet(["gtk-update-icon-cache", "-f", "/usr/share/icons/hicolor"])
     _quiet(["update-desktop-database"])

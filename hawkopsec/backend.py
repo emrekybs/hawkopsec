@@ -157,11 +157,26 @@ def interfaces() -> list[dict]:
     return out
 
 
-def ipv6_disabled() -> bool:
+def ipv6_ifaces() -> list[str]:
+    """Interfaces that hold a global IPv6 address right now."""
     try:
-        return open("/proc/sys/net/ipv6/conf/all/disable_ipv6").read().strip() == "1"
+        with open("/proc/net/if_inet6") as f:
+            rows = [ln.split() for ln in f]
     except OSError:
-        return False
+        return []
+    return [p[5] for p in rows if len(p) >= 6 and p[3] == "00" and p[5] != "lo"]
+
+
+def ipv6_disabled() -> bool:
+    """The kernel switch alone proves nothing: NetworkManager turns IPv6 on again
+    per interface. Trust our firewall block, else look for real addresses."""
+    if read_state().get("ipv6_off"):
+        return True
+    try:
+        with open("/proc/sys/net/ipv6/conf/all/disable_ipv6") as f:
+            return f.read().strip() == "1" and not ipv6_ifaces()
+    except OSError:
+        return not ipv6_ifaces()
 
 
 def hostname() -> str:

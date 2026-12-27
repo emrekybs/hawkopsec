@@ -361,6 +361,8 @@ TR = {
     "Websites also see your IPv6 address {ip6}. Disable IPv6 if you do not need it.":
         "Siteler IPv6 adresini de görüyor: {ip6}. Gerekmiyorsa IPv6'yı kapat.",
 
+    "All IPv6 traffic is blocked by the firewall.": "Bütün IPv6 trafiği güvenlik duvarında engelleniyor.",
+
     # ---- v2.2 -------------------------------------------------------------
     "New Tor circuit": "Yeni Tor devresi", "New circuit": "Devreyi yenile",
     "Get a new exit IP without turning Tor off. Open connections keep the old one.":
@@ -516,6 +518,7 @@ TR_PATTERNS = [(re.compile(a), b) for a, b in (
     (r"hostname restored -> (\S+)", r"makine adı geri yüklendi -> \1"),
     (r"timezone restored -> (\S+)", r"saat dilimi geri yüklendi -> \1"),
     (r"machine-id -> (\S+)", r"makine kimliği -> \1"),
+    (r"ERROR: IPv6 could not be blocked: (.*)", r"HATA: IPv6 engellenemedi: \1"),
     (r"no such interface (\S+)", r"\1 adlı ağ arayüzü yok"),
     (r"MAC set failed on (\S+): (.*)", r"\1 MAC adresi değiştirilemedi: \2"),
     (r"could not renew the Tor circuit: (.*)", r"Tor devresi yenilenemedi: \1"),

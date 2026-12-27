@@ -11,7 +11,7 @@ GID = 64999
 
 
 def serve_tcp(addr, reply):
-    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(addr); s.listen(16)
+    s = socket.socket(socket.AF_INET6 if ":" in addr[0] else socket.AF_INET); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(addr); s.listen(16)
 
     def conn(c):
         with c:
@@ -91,6 +91,20 @@ class Rules(unittest.TestCase):
             self.assertNotEqual(r, b"outside")
         old.close()
 
+    def test_ipv6_stays_blocked_when_an_interface_enables_it_again(self):
+        sh(f"sysctl -qw net.ipv6.conf.c0.disable_ipv6=0 && ip -6 addr add fd00::50/64 dev c0 nodad && "
+           f"nsenter -t {self.peer.pid} -n ip -6 addr add fd00::1/64 dev r0 nodad")
+
+        def v6():
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5); start = time.time()
+                try: s.connect(("fd00::1", 81)); s.sendall(b"x"); return s.recv(9).decode(), 0
+                except OSError: return "blocked", time.time() - start
+        time.sleep(0.5); self.assertEqual(v6()[0], "outside")
+        nft(self.h.IPV6_NFT); nft(self.h.IPV6_NFT)
+        result, took = v6(); subprocess.run("nft delete table ip6 hawkopsec_v6", shell=True)
+        self.assertEqual(result, "blocked"); self.assertLess(took, 0.5)      # rejected, not timed out
+
     def test_per_app(self):
         nft(self.h.app_nft(GID))
         for what, got, want in (
@@ -106,7 +120,7 @@ class Rules(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["ask"]: print(ask(sys.argv[2], sys.argv[3], int(sys.argv[4]))); sys.exit()
     if sys.argv[1:2] == ["internet"]:
-        bg(serve_tcp, ("0.0.0.0", 80), b"outside")
+        bg(serve_tcp, ("0.0.0.0", 80), b"outside"); bg(serve_tcp, ("::", 81), b"outside")
         for p in (53, 123): bg(serve_udp, ("0.0.0.0", p), b"outside")
         print("ready", flush=True); time.sleep(120); sys.exit()
     if os.geteuid() == 0 and os.environ.get("HAWK_NETNS") != "1":

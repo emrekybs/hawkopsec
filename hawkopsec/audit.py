@@ -192,28 +192,19 @@ def check_dns_leak(state, ipres):
               "No resolver belongs to your ISP: {servers}", servers=listing)
 
 
-def _global_v6_addrs():
-    out = []
-    try:
-        for line in open("/proc/net/if_inet6"):
-            p = line.split()
-            if len(p) >= 6 and p[3] == "00" and p[5] != "lo":
-                out.append(p[5])
-    except OSError:
-        pass
-    return out
-
-
 def check_ipv6_leak(state):
     tor_on = bool(state.get("tor"))
-    addrs = _global_v6_addrs()
-    if backend.ipv6_disabled() or not addrs:
+    addrs = backend.ipv6_ifaces()
+    if not addrs:
         return _c("ipv6_leak", "leak", "IPv6 leak", PASS,
                   "No global IPv6 address — nothing can leak over IPv6.")
     try:
         ip6 = backend.http_get("https://api6.ipify.org", 6).decode().strip()
     except Exception:
-        return _c("ipv6_leak", "leak", "IPv6 leak", WARN if tor_on else INFO,
+        if tor_on or state.get("ipv6_off"):
+            return _c("ipv6_leak", "leak", "IPv6 leak", PASS,
+                      "All IPv6 traffic is blocked by the firewall.")
+        return _c("ipv6_leak", "leak", "IPv6 leak", INFO,
                   "Global IPv6 present on {ifs} but outbound IPv6 is blocked.",
                   ifs=", ".join(sorted(set(addrs))))
     if not tor_on and not any(n.startswith(VPN_PREFIXES) for n in os.listdir("/sys/class/net")):

@@ -158,17 +158,37 @@ class Tor(unittest.TestCase):
         self.assertEqual(m.app_tor_on(), 1); self.assertFalse(m.load_state().get("app_tor"))
 
 
+class Mac(unittest.TestCase):
+    def test_hardware_address_returns_even_if_networkmanager_randomized_first(self):
+        m = load_helper(); hw, now = "88:f4:da:00:00:01", {"mac": "be:32:8c:00:00:02"}
+
+        def run(c, input_text=None):
+            if c[:4] == ["ip", "-o", "link", "show"]: return 0, f"2: lo: <UP> link/ether {now['mac']} permaddr {hw}"
+            if "address" in c: now["mac"] = c[-1]
+            return 0, ""
+        m.run = run; m.mac_random("lo"); self.assertNotEqual(now["mac"], hw)
+        m.mac_restore("lo"); self.assertEqual(now["mac"], hw)
+
+    def test_networkmanager_toggle_returns_the_hardware_address(self):
+        m = load_helper(); hw = "88:f4:da:00:00:01"; now = {"mac": hw}
+        m.net_ifaces = lambda: ["wlan0"]; m._ethernet = lambda i: True; m._current_mac = lambda i: now["mac"]
+        m.hardware_mac = lambda i: hw; m.set_mac = lambda i, a: now.update(mac=a) or (0, "")
+        with mock.patch.object(m.os.path, "isdir", lambda p: True): m.nm_mac_on()
+        now["mac"] = "be:32:8c:00:00:02"; m.nm_mac_off(); self.assertEqual(now["mac"], hw)
+
+
 class Boot(unittest.TestCase):
     def reboot(self, m):
         m.boot_id = lambda: "after-reboot"; m.calls.clear(); m.inputs.clear()
 
     def test_active_protection_is_reapplied(self):
         m = load_helper()
-        m.save_state({"tor": True, "firewall": True, "swap_off": True, "usb_lock": True, "mode": "GHOST"})
+        m.save_state({"tor": True, "firewall": True, "swap_off": True, "ipv6_off": True, "usb_lock": True, "mode": "GHOST"})
         m.sync_units(); self.assertTrue(os.path.exists(m.BOOT_UNIT)); self.reboot(m)
         self.assertEqual(m.boot_apply(), 0)
         rules = "".join(m.inputs)
         self.assertIn("hawkopsec_torfw", rules); self.assertIn("hawkopsec_fw", rules)
+        self.assertIn("hawkopsec_v6", rules)
         self.assertIn("swapoff -a", m.calls)
         self.assertFalse(m.load_state()["usb_lock"])
 

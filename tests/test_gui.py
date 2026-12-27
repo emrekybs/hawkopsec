@@ -121,12 +121,17 @@ class LeakTexts(unittest.TestCase):
         self.assertEqual(c["params"]["ips"], "2a02:db8::1 (wlan0, +36)")
 
     def test_ipv6_text_matches_the_situation(self):
-        with mock.patch.object(audit, "_global_v6_addrs", lambda: ["wlan0"]), \
-             mock.patch.object(backend, "ipv6_disabled", lambda: False), \
+        with mock.patch.object(backend, "ipv6_ifaces", lambda: ["wlan0"]), \
              mock.patch.object(backend, "http_get", lambda *a: b"2a02:db8::1"), \
              mock.patch.object(audit.os, "listdir", lambda p: ["lo", "wlan0"]):
             c = audit.check_ipv6_leak({}); self.assertEqual(c["status"], "warn"); self.assertNotIn("Tor", c["detail"])
             c = audit.check_ipv6_leak({"tor": True}); self.assertEqual(c["status"], "fail"); self.assertIn("Tor", c["detail"])
+
+    def test_ipv6_switch_alone_is_not_trusted(self):
+        """NetworkManager re-enables IPv6 per interface while 'all' still says off."""
+        with mock.patch.object(backend, "ipv6_ifaces", lambda: ["wlan0"]):
+            with mock.patch.object(backend, "read_state", lambda: {}): self.assertFalse(backend.ipv6_disabled())
+            with mock.patch.object(backend, "read_state", lambda: {"ipv6_off": True}): self.assertTrue(backend.ipv6_disabled())
 
     def test_every_leak_text_is_translated(self):
         path = os.path.join(REPO, "hawkopsec", "audit.py"); missing = []

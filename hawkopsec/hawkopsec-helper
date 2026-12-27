@@ -13,7 +13,7 @@ Usage:  hawkopsec-helper <verb> [args...]
 """
 import json, os, re, shutil, subprocess, sys, time, random, secrets, pwd, glob
 
-VERSION = "2.2.2"              # must match the package; the GUI offers an update when older
+VERSION = "2.2.3"              # must match the package; the GUI offers an update when older
 
 STATE_DIR  = "/var/lib/hawkopsec"
 BACKUP_DIR = os.path.join(STATE_DIR, "backup")
@@ -613,15 +613,33 @@ def _rand_mac():
     return ":".join(["%02x" % first] + ["%02x" % random.randint(0, 255) for _ in range(5)])
 
 
+def hardware_mac(iface):
+    """The burned-in address; the current one may be random already (NetworkManager)."""
+    _, o = run(["ip", "-o", "link", "show", "dev", iface])
+    m = re.search(r"\bpermaddr ([0-9a-f:]{17})", o)
+    return m.group(1) if m else _current_mac(iface)
+
+
+def _current_mac(iface):
+    try:
+        with open(f"/sys/class/net/{iface}/address") as f: return f.read().strip()
+    except OSError: return ""
+
+
+def set_mac(iface, mac):
+    run(["ip", "link", "set", "dev", iface, "down"])
+    rc, o = run(["ip", "link", "set", "dev", iface, "address", mac])
+    run(["ip", "link", "set", "dev", iface, "up"])
+    return rc, o
+
+
 def mac_random(iface):
     ap = f"/sys/class/net/{iface}/address"
     if not os.path.exists(ap): log(f"no such interface {iface}"); return 1
     st = load_state(); orig = st.setdefault("mac_orig", {})
-    if iface not in orig: orig[iface] = open(ap).read().strip(); save_state(st)
+    if iface not in orig: orig[iface] = hardware_mac(iface); save_state(st)
     new = _rand_mac()
-    run(["ip", "link", "set", "dev", iface, "down"])
-    rc, o = run(["ip", "link", "set", "dev", iface, "address", new])
-    run(["ip", "link", "set", "dev", iface, "up"])
+    rc, o = set_mac(iface, new)
     if rc != 0: log(f"MAC set failed on {iface}: {o}"); return 1
     st = load_state(); st.setdefault("mac_spoofed", {})[iface] = new; save_state(st)
     log(f"{iface} MAC -> {new}"); return 0
@@ -630,9 +648,7 @@ def mac_random(iface):
 def mac_restore(iface):
     st = load_state(); orig = st.get("mac_orig", {}).get(iface)
     if not orig: return 0
-    run(["ip", "link", "set", "dev", iface, "down"])
-    run(["ip", "link", "set", "dev", iface, "address", orig])
-    run(["ip", "link", "set", "dev", iface, "up"])
+    set_mac(iface, orig)
     st.get("mac_spoofed", {}).pop(iface, None); st["mac_orig"].pop(iface, None)
     save_state(st); log(f"{iface} MAC restored -> {orig}"); return 0
 
@@ -791,16 +807,46 @@ def firewall_off():
 IPV6_FILE = "/etc/sysctl.d/98-hawkopsec-ipv6.conf"
 
 
+# The sysctl alone does not last: NetworkManager switches IPv6 back on for an
+# interface whenever it connects. This table keeps it blocked regardless.
+# "reject" lets programs fall back to IPv4 at once instead of timing out.
+IPV6_NFT = """
+table ip6 hawkopsec_v6
+delete table ip6 hawkopsec_v6
+table ip6 hawkopsec_v6 {
+  chain input {
+    type filter hook input priority -5; policy drop;
+    iif lo accept
+  }
+  chain output {
+    type filter hook output priority -5; policy drop;
+    oif lo accept
+    meta l4proto tcp reject with tcp reset
+    reject with icmpv6 type admin-prohibited
+  }
+  chain forward {
+    type filter hook forward priority -5; policy drop;
+  }
+}
+"""
+
+
 def ipv6_off():
     st = load_state()
     if not st.get("ipv6_off"):
         st["ipv6_prev"] = _sysctl("net.ipv6.conf.all.disable_ipv6"); save_state(st)
     write_file(IPV6_FILE, "net.ipv6.conf.all.disable_ipv6=1\n"
                "net.ipv6.conf.default.disable_ipv6=1\nnet.ipv6.conf.lo.disable_ipv6=1\n")
-    run(["sysctl", "--system"]); flag("ipv6_off", True); log("IPv6 disabled."); return 0
+    run(["sysctl", "--system"])
+    rc, o = run(["nft", "-f", "-"], input_text=IPV6_NFT)
+    if rc != 0:
+        ipv6_restore()
+        log("ERROR: IPv6 could not be blocked: " + (o.strip().splitlines() or ["nft"])[0]); return 1
+    flag("ipv6_off", True); log("IPv6 disabled."); return 0
 
 
 def ipv6_on():
+    run(["nft", "delete", "table", "ip6", "hawkopsec_v6"])
     if os.path.exists(IPV6_FILE): os.remove(IPV6_FILE)
     for s in ("all", "default", "lo"):
         run(["sysctl", "-w", f"net.ipv6.conf.{s}.disable_ipv6=0"])
@@ -810,6 +856,7 @@ def ipv6_on():
 def ipv6_restore():
     """Reset: IPv6 that was already off before HawkOpsec stays off."""
     if load_state().get("ipv6_prev") != "1": return ipv6_on()
+    run(["nft", "delete", "table", "ip6", "hawkopsec_v6"])
     if os.path.exists(IPV6_FILE): os.remove(IPV6_FILE)
     flag("ipv6_off", False); return 0
 
@@ -930,6 +977,11 @@ NM_MAC_CONF = "/etc/NetworkManager/conf.d/hawkopsec-mac.conf"
 def nm_mac_on():
     if not os.path.isdir("/etc/NetworkManager"):
         log("NetworkManager not present; skipping."); return 1
+    st = load_state()
+    if "nm_mac_hw" not in st:           # who used the hardware address before us
+        st["nm_mac_hw"] = {i: hardware_mac(i) for i in net_ifaces() if _ethernet(i)
+                           and hardware_mac(i) == _current_mac(i)}
+        save_state(st)
     write_file(NM_MAC_CONF,
                "[device]\nwifi.scan-rand-mac-address=yes\n\n"
                "[connection]\nwifi.cloned-mac-address=random\n"
@@ -941,6 +993,11 @@ def nm_mac_on():
 
 def nm_mac_off():
     if os.path.exists(NM_MAC_CONF): os.remove(NM_MAC_CONF)
+    # without the drop-in NetworkManager keeps the last random address
+    st = load_state()
+    for i, hw in st.pop("nm_mac_hw", {}).items():
+        if hw and _current_mac(i) not in ("", hw): set_mac(i, hw)
+    save_state(st)
     run(["systemctl", "restart", "NetworkManager"])
     flag("nm_mac", False); log("NetworkManager MAC randomization OFF."); return 0
 
@@ -1110,7 +1167,7 @@ def reset_all():
 # --------------------------------------------------------------------------- #
 BOOT_UNIT    = "/etc/systemd/system/hawkopsec-boot.service"
 PROFILE_UNIT = "/etc/systemd/system/hawkopsec-profile.service"
-RUNTIME = ("tor", "app_tor", "firewall", "swap_off", "bluetooth_off", "usb_lock", "panic", "mac_spoofed")
+RUNTIME = ("tor", "app_tor", "firewall", "ipv6_off", "swap_off", "bluetooth_off", "usb_lock", "panic", "mac_spoofed")
 
 _SECURE = [("harden-sysctl",), ("firewall-on",), ("dns-set", "quad9"), ("ipv6-off",),
            ("telemetry-off",), ("journald-volatile",)]
@@ -1139,6 +1196,7 @@ def expire_after_reboot():
     st = load_state()
     if st.get("boot_id") in (None, boot_id()): return
     _expire(st, ("tor", "app_tor", "firewall", "swap_off", "usb_lock", "panic"))
+    if st.get("ipv6_off") and run(["nft", "-f", "-"], input_text=IPV6_NFT)[0] != 0: st["ipv6_off"] = False
     save_state(st)
 
 
@@ -1154,6 +1212,9 @@ def boot_apply():
         gid = _app_gid()
         rc, o = run(["nft", "-f", "-"], input_text=app_nft(gid)) if gid is not None else (1, "no group")
         if rc != 0: log("boot: per-app rules failed: " + o); st["app_tor"] = False; rc_all = 1
+    if st.get("ipv6_off"):
+        rc, o = run(["nft", "-f", "-"], input_text=IPV6_NFT)
+        if rc != 0: log("boot: IPv6 rules failed: " + o); st["ipv6_off"] = False; rc_all = 1
     if st.get("swap_off"): run(["swapoff", "-a"])
     if st.get("bluetooth_off"): run(["systemctl", "--no-block", "stop", "bluetooth.service"])
     # USB lock is not re-applied: a keyboard detected late would stay locked out
