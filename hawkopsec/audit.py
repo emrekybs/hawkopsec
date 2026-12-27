@@ -478,9 +478,7 @@ def check_tor_browser():
 
 
 def check_webrtc():
-    profs = [p for p in glob.glob(os.path.expanduser("~/.mozilla/firefox/*"))
-             + glob.glob(os.path.expanduser("~/.librewolf/*"))
-             if os.path.exists(os.path.join(p, "prefs.js"))]
+    profs = backend._ff_profiles()
     if not profs:
         return _c("webrtc", "preflight", "WebRTC (Firefox)", SKIP, "No Firefox profile found.")
     bad = []
@@ -548,10 +546,11 @@ def check_ff_wipe():
 
 
 def check_timezone():
-    _, tz = _run(["timedatectl", "show", "-p", "Timezone", "--value"])
-    if not tz:
-        try: tz = os.path.realpath("/etc/localtime").split("zoneinfo/")[-1]
-        except OSError: tz = "?"
+    # the window asks every few seconds: read the link, start timedatectl only if needed
+    try: link = os.readlink("/etc/localtime")
+    except OSError: link = ""
+    tz = link.split("zoneinfo/")[1] if "zoneinfo/" in link else ""
+    if not tz: tz = _run(["timedatectl", "show", "-p", "Timezone", "--value"])[1] or "?"
     if tz in ("UTC", "Etc/UTC", "Universal", "Zulu", "Etc/Universal"):
         return _c("tz", "preflight", "Timezone", PASS, "System clock reports UTC.")
     return _c("tz", "preflight", "Timezone", WARN,
@@ -584,7 +583,7 @@ def check_mac(state):
 
 
 def check_firewall(state):
-    if state.get("firewall") or state.get("tor"):
+    if state.get("firewall"):          # Tor mode alone does not filter inbound
         return _c("fw", "preflight", "Firewall", PASS, "Inbound default-deny is active.")
     return _c("fw", "preflight", "Firewall", WARN, "No HawkOpsec firewall is active.")
 
@@ -681,12 +680,23 @@ def check_vpn():
 
 
 # --------------------------------------------------------------------------- #
-def check_resolver(state):
-    rs = backend.resolvers()
-    if state.get("tor") and rs != ["127.0.0.1"]:
-        return _c("resolver", "leak", "DNS", FAIL,
-                  "Tor mode is on but the system resolver was changed to {rs}.", rs=", ".join(rs) or "?")
-    return _c("resolver", "leak", "DNS", PASS, "")
+def check_dns_redirect(state):
+    """Ask a LAN address for a .onion name. With the redirect in place Tor itself
+    answers from its virtual range; /etc/resolv.conf does not matter for this
+    (NetworkManager may rewrite it, the firewall still sends DNS to Tor)."""
+    host = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
+    q = (os.urandom(2) + b"\x01\x00\x00\x01" + 6 * b"\0"
+         + b"".join(bytes([len(p)]) + p.encode() for p in host.split(".")) + b"\0\x00\x01\x00\x01")
+    for _ in range(2):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(3)
+            try:
+                s.sendto(q, ("192.168.255.254", 53)); data = s.recv(512)
+            except OSError:
+                continue
+        if data[:2] == q[:2] and data[6:8] != b"\0\0" and data[-4] == 10 and data[-3] >= 192:
+            return _c("tor_dns", "leak", "DNS leak", PASS, "")
+    return _c("tor_dns", "leak", "DNS leak", FAIL, "DNS queries are not being sent through Tor.")
 
 
 def watch_once(full=True) -> list:
@@ -695,7 +705,9 @@ def watch_once(full=True) -> list:
     st = backend.read_state()
     if not st.get("tor"):
         return []
-    checks = [check_tor_service(st), check_udp_leak(st), check_resolver(st)]
+    checks = [check_tor_service(st), check_udp_leak(st)]
+    if checks[0]["status"] == PASS:        # with Tor down nothing can answer
+        checks.append(check_dns_redirect(st))
     if full:
         ip = backend.ip_check(retries=1, wait=False)
         if "error" not in ip:          # a slow circuit is not a leak

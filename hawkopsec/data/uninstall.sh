@@ -14,7 +14,11 @@ fi
 for H in /usr/local/lib/hawkopsec/hawkopsec-helper; do
     if [ -x "$H" ]; then
         echo "[*] Reverting all HawkOpsec system changes ..."
-        "$H" reset-all || true
+        if ! "$H" reset-all && [ "${1:-}" != "--force" ]; then
+            echo "[!] Some changes could not be reverted; backups are kept in /var/lib/hawkopsec." >&2
+            echo "    Run it again, or use --force to remove HawkOpsec anyway." >&2
+            exit 1
+        fi
     fi
 done
 # drop the shutdown RAM-wipe unit if it is still around
@@ -24,6 +28,8 @@ rm -f /etc/systemd/system/hawkopsec-ramwipe.service
 rm -f /etc/systemd/system/hawkopsec-boot.service /etc/systemd/system/hawkopsec-profile.service
 rm -f /etc/modprobe.d/hawkopsec-webcam.conf
 systemctl daemon-reload >/dev/null 2>&1 || true
+
+groupdel hawkopsec-tor >/dev/null 2>&1 || true
 
 echo "[*] Removing binaries and data"
 rm -rf /usr/local/lib/hawkopsec        # source pkg + helper
@@ -51,6 +57,7 @@ command -v xdg-desktop-menu        >/dev/null 2>&1 && xdg-desktop-menu forceupda
 U="${SUDO_USER:-}"
 [ -z "$U" ] && [ -n "${PKEXEC_UID:-}" ] && U="$(getent passwd "${PKEXEC_UID}" | cut -d: -f1)"
 if [ -n "$U" ]; then
+    pkill -u "$U" -f 'hawkopsec\.leaktest --watch' >/dev/null 2>&1 || true   # leak watchdog
     HOMEDIR="$(getent passwd "$U" | cut -d: -f6)"
     [ -n "$HOMEDIR" ] && rm -f "$HOMEDIR/.config/systemd/user/hawkopsec-watch.service" \
         "$HOMEDIR/.config/systemd/user/default.target.wants/hawkopsec-watch.service" 2>/dev/null || true

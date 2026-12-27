@@ -86,8 +86,10 @@ def remove():
     script = os.path.join(LIBDIR, "uninstall")
     if not os.path.exists(script):
         script = os.path.join(PKG, "data", "uninstall.sh")
-    subprocess.run(["bash", script])
+    rc = subprocess.run(["bash", script]).returncode
+    if rc: return rc
     print("[i] Python package itself: pip uninstall hawkopsec")
+    return 0
 
 
 def _elevate(args):
@@ -116,7 +118,7 @@ def main(argv=None):
     if os.geteuid() != 0:
         return _elevate(args)
     if args.remove:
-        remove(); return 0
+        return remove()
     exec_path = args.exec_path
     if not exec_path:   # sudo keeps argv[0]; the GUI launcher sits next to us
         cand = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "hawkopsec")

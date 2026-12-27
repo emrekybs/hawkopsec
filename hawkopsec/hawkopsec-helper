@@ -13,6 +13,8 @@ Usage:  hawkopsec-helper <verb> [args...]
 """
 import json, os, re, shutil, subprocess, sys, time, random, secrets, pwd, glob
 
+VERSION = "2.2.1"              # must match the package; the GUI offers an update when older
+
 STATE_DIR  = "/var/lib/hawkopsec"
 BACKUP_DIR = os.path.join(STATE_DIR, "backup")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
@@ -29,7 +31,8 @@ CTL_PORT  = 9061
 APP_GROUP = "hawkopsec-tor"     # processes in this group may only talk through Tor
 BRIDGE_FILE = os.path.join(STATE_DIR, "bridges")   # root-only, bridges are private
 
-PANIC_KILL = ["firefox", "firefox-esr", "firefox.real", "librewolf", "brave", "vivaldi-bin",
+PANIC_KILL = ["firefox", "firefox-bin", "firefox-esr", "firefox.real", "GeckoMain", "librewolf",
+              "mullvad-browser", "thunderbird-bin", "brave", "vivaldi-bin",
               "chrome", "chromium", "chromium-browser",
               "thunderbird", "signal-desktop", "telegram-desktop", "keepassxc",
               "slack", "discord", "element-desktop", "Telegram", "Discord",
@@ -84,7 +87,7 @@ def save_state(st):
     """Atomic: a crash half-way must never lose the record of the originals."""
     ensure_dirs()
     st["boot_id"] = boot_id()
-    tmp = STATE_FILE + ".tmp"
+    tmp = f"{STATE_FILE}.{os.getpid()}.tmp"     # panic may write while another verb runs
     with open(tmp, "w") as f:
         json.dump(st, f, indent=2); f.flush(); os.fsync(f.fileno())
     os.chmod(tmp, 0o644)
@@ -152,6 +155,13 @@ VIRT_IFACE_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "vmnet", "vboxnet
 
 def _real_iface(name):
     return not any(name == p or name.startswith(p) for p in VIRT_IFACE_PREFIXES)
+
+
+def _ethernet(name):
+    """Ethernet/Wi-Fi only: mobile modems and raw-IP links have no MAC to change."""
+    try:
+        with open(f"/sys/class/net/{name}/type") as f: return f.read().strip() == "1"
+    except OSError: return False
 
 
 def net_ifaces():
@@ -724,14 +734,30 @@ fs.suid_dumpable=0
 """
 
 
+def _sysctl(key):
+    rc, o = run(["sysctl", "-n", key])
+    return o.strip() if rc == 0 else None
+
+
 def harden_sysctl():
+    st = load_state()
+    if "sysctl_prev" not in st:
+        keys = [ln.split("=")[0] for ln in SYSCTL_BODY.splitlines() if "=" in ln]
+        st["sysctl_prev"] = {k: v for k in keys if (v := _sysctl(k)) is not None}
+        save_state(st)
     write_file(SYSCTL_FILE, SYSCTL_BODY); run(["sysctl", "--system"])
     flag("sysctl", True); log("kernel hardening applied."); return 0
 
 
 def unharden_sysctl():
     if os.path.exists(SYSCTL_FILE): os.remove(SYSCTL_FILE)
-    flag("sysctl", False); log("kernel hardening removed (values reset on reboot)."); return 0
+    ours = dict(ln.split("=") for ln in SYSCTL_BODY.splitlines() if "=" in ln)
+    st = load_state()
+    for k, v in st.pop("sysctl_prev", {}).items():
+        # leave values alone that somebody else (e.g. Docker) changed meanwhile
+        if v != ours.get(k) and _sysctl(k) == ours.get(k): run(["sysctl", "-w", f"{k}={v}"])
+    st["sysctl"] = False; save_state(st)
+    log("kernel hardening removed (a few values need a reboot)."); return 0
 
 
 def firewall_on():
@@ -766,6 +792,9 @@ IPV6_FILE = "/etc/sysctl.d/98-hawkopsec-ipv6.conf"
 
 
 def ipv6_off():
+    st = load_state()
+    if not st.get("ipv6_off"):
+        st["ipv6_prev"] = _sysctl("net.ipv6.conf.all.disable_ipv6"); save_state(st)
     write_file(IPV6_FILE, "net.ipv6.conf.all.disable_ipv6=1\n"
                "net.ipv6.conf.default.disable_ipv6=1\nnet.ipv6.conf.lo.disable_ipv6=1\n")
     run(["sysctl", "--system"]); flag("ipv6_off", True); log("IPv6 disabled."); return 0
@@ -776,6 +805,13 @@ def ipv6_on():
     for s in ("all", "default", "lo"):
         run(["sysctl", "-w", f"net.ipv6.conf.{s}.disable_ipv6=0"])
     flag("ipv6_off", False); log("IPv6 re-enabled."); return 0
+
+
+def ipv6_restore():
+    """Reset: IPv6 that was already off before HawkOpsec stays off."""
+    if load_state().get("ipv6_prev") != "1": return ipv6_on()
+    if os.path.exists(IPV6_FILE): os.remove(IPV6_FILE)
+    flag("ipv6_off", False); return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -833,7 +869,11 @@ def bluetooth_on():
 
 
 def swap_off():
-    run(["swapoff", "-a"]); flag("swap_off", True)
+    rc, o = run(["swapoff", "-a"])
+    if rc != 0:
+        run(["swapon", "-a"])
+        log("could not turn swap off — not enough free RAM. Close some programs and retry."); return 1
+    flag("swap_off", True)
     log("swap disabled (prevents secrets leaking to disk)."); return 0
 
 
@@ -994,6 +1034,8 @@ table inet hawkopsec_panic {
     try:
         with open("/proc/sys/vm/drop_caches", "w") as f: f.write("3\n")
     except OSError: pass
+    _lock(3)                    # the network is cut already; only the record waits
+    expire_after_reboot()
     flag("panic", True); log("PANIC engaged."); return 0
 
 
@@ -1020,7 +1062,7 @@ def reset_all():
         (bridge_off,          st.get("bridges")),
         (dns_restore,         st.get("dns")),
         (firewall_off,        st.get("firewall")),
-        (ipv6_on,             st.get("ipv6_off")),
+        (ipv6_restore,        st.get("ipv6_off")),
         (unharden_sysctl,     st.get("sysctl")),
         (telemetry_restore,   st.get("telemetry")),
         (journald_persistent, st.get("journald_volatile")),
@@ -1051,11 +1093,14 @@ def reset_all():
     if failed:      # never throw away the originals that are still needed
         log("RESET incomplete — backups kept, run Reset system again. Failed: " + ", ".join(failed))
         return 1
+    panicked = load_state().get("panic")
     try:
         shutil.rmtree(BACKUP_DIR, ignore_errors=True)
         if os.path.exists(STATE_FILE): os.remove(STATE_FILE)
     except OSError: pass
-    ensure_dirs(); save_state({"mode": "BASELINE"})
+    # panic pressed while this reset was running: keep it, or it could not be ended
+    late = {"panic": True} if panicked and not st.get("panic") else {}
+    ensure_dirs(); save_state({"mode": "BASELINE", **late})
     log("=== RESET complete — system back to baseline ===")
     return 0
 
@@ -1136,7 +1181,7 @@ def boot_run():
     failed = []
     steps = [s for s in PROFILES[name] if s[0] != "usb-lock"]
     if name != "SECURE":
-        steps[-1:-1] = [("mac-random", i) for i in net_ifaces()]     # before Tor starts
+        steps[-1:-1] = [("mac-random", i) for i in net_ifaces() if _ethernet(i)]   # before Tor
     for verb, *args in steps:
         if load_state().get(STEP_FLAG.get(verb, "")): continue
         if verb == "nm-mac-on" and not os.path.isdir("/etc/NetworkManager"): continue
@@ -1205,6 +1250,21 @@ VERBS = {
 }
 
 
+_lock_file = None
+
+
+def _lock(timeout=None):
+    """Serialize helper runs. With a timeout, go on without the lock afterwards."""
+    import fcntl
+    global _lock_file
+    _lock_file = open(os.path.join(STATE_DIR, ".lock"), "w")
+    if timeout is None: fcntl.flock(_lock_file, fcntl.LOCK_EX); return
+    end = time.time() + timeout
+    while time.time() < end:
+        try: fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB); return
+        except OSError: time.sleep(0.1)
+
+
 def main():
     if os.geteuid() != 0:
         log("ERROR: helper must run as root (via pkexec)."); return 2
@@ -1212,10 +1272,9 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] not in VERBS:
         log("usage: hawkopsec-helper <" + "|".join(VERBS) + ">"); return 2
     verb, args = sys.argv[1], sys.argv[2:]
-    import fcntl
-    lock = open(os.path.join(STATE_DIR, ".lock"), "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)          # serialize concurrent helper runs
-    if verb != "boot-apply": expire_after_reboot()
+    if verb != "panic":             # panic must never wait for a running action
+        _lock()
+        if verb != "boot-apply": expire_after_reboot()
     try:
         rc = VERBS[verb](*args) or 0
         sync_units()

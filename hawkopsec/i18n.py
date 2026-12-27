@@ -1,6 +1,7 @@
 """HawkOpsec — minimal i18n. English source strings, Turkish lookup table."""
 import json
 import os
+import re
 
 _CONFIG_DIR = os.path.expanduser("~/.config/hawkopsec")
 _CONFIG = os.path.join(_CONFIG_DIR, "config.json")
@@ -398,8 +399,7 @@ TR = {
     "The watchdog needs the pipx or source install.": "Bekçi için pipx veya kaynak kurulumu gerekir.",
     "Leak detected": "Sızıntı algılandı",
     "The leak is gone — Tor routing works again.": "Sızıntı giderildi — Tor yönlendirme yeniden çalışıyor.",
-    "Tor mode is on but the system resolver was changed to {rs}.":
-        "Tor modu açık ama sistemin DNS sunucusu {rs} olarak değişmiş.",
+    "DNS queries are not being sent through Tor.": "DNS sorguları Tor'dan geçmiyor.",
     "Apply the active profile at boot": "Etkin profili açılışta uygula",
     "The profile selected on the Overview page is set up again on every start. USB lockdown is left out so a keyboard cannot be locked out.":
         "Genel Durum sayfasında seçili profil her açılışta yeniden kurulur. Klavye kilitlenmesin diye USB kilidi buna dahil değildir.",
@@ -416,6 +416,61 @@ TR = {
     "Update system helper": "Sistem yardımcısını güncelle",
     "This version ships a newer system helper. Update it now?":
         "Bu sürüm daha yeni bir sistem yardımcısıyla geliyor. Şimdi güncellensin mi?",
+    # ---- result messages of the helper and the backend ---------------------
+    "starting Tor service ...": "Tor servisi başlatılıyor ...",
+    "ERROR: Tor did not come up (TransPort 9040). Rolling back; network intact. Check: systemctl status tor":
+        "HATA: Tor başlamadı (TransPort 9040). Geri alınıyor; ağ bağlantısı sağlam. Kontrol: systemctl status tor",
+    "TOR transparent proxy ACTIVE.": "Tor yönlendirme etkin.",
+    "TOR disabled, resolver restored.": "Tor kapatıldı, DNS ayarı geri yüklendi.",
+    "DNS restored.": "DNS ayarı geri yüklendi.",
+    "timezone -> UTC": "saat dilimi -> UTC", "machine-id restored.": "makine kimliği geri yüklendi.",
+    "kernel hardening applied.": "çekirdek sertleştirme uygulandı.",
+    "kernel hardening removed (a few values need a reboot).":
+        "çekirdek sertleştirme kaldırıldı (birkaç değer için yeniden başlatmak gerekir).",
+    "firewall active — default-deny inbound.": "güvenlik duvarı etkin — gelen trafik reddediliyor.",
+    "firewall disabled.": "güvenlik duvarı kapatıldı.",
+    "IPv6 disabled.": "IPv6 kapatıldı.", "IPv6 re-enabled.": "IPv6 yeniden açıldı.",
+    "crash reporting / coredumps disabled.": "çökme raporları kapatıldı.",
+    "crash reporting restored.": "çökme raporları geri yüklendi.",
+    "Bluetooth blocked.": "Bluetooth engellendi.", "Bluetooth unblocked.": "Bluetooth engeli kaldırıldı.",
+    "swap disabled (prevents secrets leaking to disk).": "swap kapatıldı (parolalar diske sızmaz).",
+    "swap re-enabled.": "swap yeniden açıldı.",
+    "could not turn swap off — not enough free RAM. Close some programs and retry.":
+        "swap kapatılamadı — boş RAM yetmiyor. Birkaç programı kapatıp yeniden dene.",
+    "USB lockdown — new devices blocked (existing keep working).":
+        "USB kilidi açık — yeni aygıtlar engelleniyor (takılı olanlar çalışır).",
+    "USB lockdown lifted.": "USB kilidi kaldırıldı.", "webcam re-enabled.": "kamera yeniden açıldı.",
+    "NetworkManager persistent MAC randomization ON.": "NetworkManager ile kalıcı rastgele MAC açık.",
+    "NetworkManager MAC randomization OFF.": "NetworkManager ile rastgele MAC kapalı.",
+    "NetworkManager not present; skipping.": "NetworkManager bulunamadı.",
+    "RAM wipe on shutdown ENABLED (cold-boot mitigation).": "Kapanışta RAM silme açık.",
+    "RAM wipe on shutdown DISABLED.": "Kapanışta RAM silme kapalı.",
+    "journals, DNS cache, coredumps, logins and package cache cleaned.":
+        "sistem kayıtları, DNS önbelleği, çökme dökümleri, oturum kayıtları ve paket önbelleği temizlendi.",
+    "journald -> volatile (RAM only).": "sistem kayıtları artık sadece RAM'de.",
+    "journald storage restored.": "sistem kayıtlarının yeri geri yüklendi.",
+    "PANIC engaged.": "PANİK etkin.", "panic cleared, interfaces up.": "panik bitti, ağ yeniden açık.",
+    "=== RESET complete — system back to baseline ===": "=== Sıfırlama tamam — sistem varsayılan durumda ===",
+    "ERROR: tor not installed (apt install tor / pacman -S tor)":
+        "HATA: tor kurulu değil (apt install tor / pacman -S tor)",
+    "ERROR: nftables not installed (apt install nftables / pacman -S nftables)":
+        "HATA: nftables kurulu değil (apt install nftables / pacman -S nftables)",
+    "nftables missing": "nftables kurulu değil", "No bridge line given.": "Köprü satırı girilmedi.",
+    "ERROR: could not determine the calling user.": "HATA: işlemi başlatan kullanıcı belirlenemedi.",
+    "ERROR: systemd-resolved not installed — DNS-over-TLS needs it (Debian: apt install systemd-resolved). DNS left unchanged.":
+        "HATA: systemd-resolved kurulu değil — şifreli DNS için gerekli (Debian: apt install systemd-resolved). DNS değiştirilmedi.",
+    "no browser found; install torbrowser-launcher": "tarayıcı bulunamadı; torbrowser-launcher kur",
+    "no Firefox profile found (open Firefox once first)": "Firefox profili bulunamadı (önce Firefox'u bir kez aç)",
+    "Firefox not found (checked PATH, /snap, /usr/lib, Flatpak) — install firefox": "Firefox bulunamadı — firefox kur",
+    "launched firefox — install Tor Browser for real anonymity": "Firefox açıldı — gerçek anonimlik için Tor Browser kur",
+    "no browser profiles found": "tarayıcı profili bulunamadı",
+    "install 'mat2' (recommended) or 'perl-image-exiftool'": "'mat2' (önerilen) veya 'perl-image-exiftool' kur",
+    "system helper not installed — run: hawkopsec-setup (or accept the setup prompt at start-up)":
+        "sistem yardımcısı kurulu değil — hawkopsec-setup çalıştır (ya da açılıştaki kurulum sorusunu onayla)",
+    "pkexec not found — install polkit (policykit-1).": "pkexec bulunamadı — polkit kur (policykit-1).",
+    "pkexec not found — run: hawkopsec-setup": "pkexec bulunamadı — hawkopsec-setup çalıştır",
+    "pkexec not found": "pkexec bulunamadı",
+
     "Delete shell history, recent files, thumbnails and empty the trash? This cannot be undone.":
         "Komut geçmişi, son dosyalar ve küçük resimler silinsin, çöp kutusu boşaltılsın mı? Bu işlem geri alınamaz.",
 }
@@ -448,6 +503,51 @@ def mode_label(name):
     if _lang == "tr" and name in TR:
         return TR[name]
     return name.capitalize()
+
+
+# messages that contain values; group numbers refer to the English text
+TR_PATTERNS = [(re.compile(a), b) for a, b in (
+    (r"DNS-over-TLS via (\S+) \((\S+)\)\.", r"Şifreli DNS: \1 (\2)."),
+    (r"(\S+) MAC restored -> (\S+)", r"\1 MAC adresi geri yüklendi -> \2"),
+    (r"hostname -> (\S+)", r"makine adı -> \1"),
+    (r"hostname restored -> (\S+)", r"makine adı geri yüklendi -> \1"),
+    (r"timezone restored -> (\S+)", r"saat dilimi geri yüklendi -> \1"),
+    (r"machine-id -> (\S+)", r"makine kimliği -> \1"),
+    (r"no such interface (\S+)", r"\1 adlı ağ arayüzü yok"),
+    (r"MAC set failed on (\S+): (.*)", r"\1 MAC adresi değiştirilemedi: \2"),
+    (r"could not renew the Tor circuit: (.*)", r"Tor devresi yenilenemedi: \1"),
+    (r"webcam driver is busy — close apps using the camera, then retry\..*",
+     r"kamera kullanımda — kamerayı kullanan uygulamaları kapatıp yeniden dene."),
+    (r"RESET incomplete — backups kept, run Reset system again\. Failed: (.*)",
+     r"Sıfırlama yarım kaldı — yedekler duruyor, yeniden “Sistemi sıfırla”. Başarısız: \1"),
+    (r"hardened (\d+) Firefox profile\(s\) — restart the browser",
+     r"\1 Firefox profili sertleştirildi — tarayıcıyı yeniden başlat"),
+    (r"(\d+) Firefox profile\(s\) now wipe history/cookies/cache on close — restart the browser",
+     r"\1 Firefox profili kapanışta geçmiş/çerez/önbellek siliyor — tarayıcıyı yeniden başlat"),
+    (r"cleaned (\d+) Firefox and (\d+) Chromium-family profile\(s\); bookmarks & passwords kept",
+     r"\1 Firefox ve \2 Chromium tabanlı profil temizlendi; yer imleri ve parolalar duruyor"),
+    (r"RAM-only browser started; profile lives in .* and is deleted on close.*",
+     r"RAM tarayıcı açıldı; profili kapanınca silinir"),
+    (r"metadata stripped from (\d+)/(\d+) file\(s\)", r"\2 dosyanın \1 tanesinden üst veri silindi"),
+    (r"securely deleted (\d+)/(\d+) item\(s\)", r"\2 ögenin \1 tanesi güvenle silindi"),
+    (r"close these browsers first: (.*)", r"önce şu tarayıcıları kapat: \1"),
+    (r"clipboard cleared.*", r"pano temizlendi"),
+    (r"Profile at boot: off", r"Açılışta profil: kapalı"),
+    (r"Profile at boot: (\S+)", r"Açılışta profil: \1"),
+    (r"mode -> (\S+)", r"mod -> \1"),
+)]
+
+
+def tr_msg(s):
+    """Like tr(), for result messages with names or numbers in them."""
+    if _lang == "tr" and s not in TR:
+        for rx, out in TR_PATTERNS:
+            m = rx.fullmatch(s)
+            if m:
+                s = re.sub(r"\b(SECURE|PUBLIC|HARDENED|GHOST|PARANOID|BASELINE)\b",
+                           lambda k: TR.get(k.group(), k.group()), m.expand(out))
+                break
+    return tr(s)
 
 
 def tr(s):

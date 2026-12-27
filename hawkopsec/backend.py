@@ -7,6 +7,7 @@ checks that don't need root (MAC, IPv6, hostname, resolvers, Tor/IP).
 """
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -48,13 +49,19 @@ def system_integrated() -> bool:
     return bool(helper_path())
 
 
+def _helper_version(path) -> tuple:
+    with open(path, encoding="utf-8") as f:
+        m = re.search(r'^VERSION = "([\d.]+)"', f.read(4000), re.M)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+
 def helper_outdated() -> bool:
     """pip/pipx upgrades only replace this package; the root-owned helper in
-    /usr/local stays old until the setup step runs again."""
+    /usr/local stays old until the setup step runs again. A newer helper (from
+    a second, newer install) is fine and must not be downgraded."""
     try:
-        with open(SYSTEM_HELPER, "rb") as a, open(_LOCAL, "rb") as c:
-            return a.read() != c.read()
-    except OSError:
+        return _helper_version(SYSTEM_HELPER) < _helper_version(_LOCAL)
+    except (OSError, UnicodeDecodeError):
         return False          # not installed, or a compiled build without the script
 
 
@@ -141,6 +148,8 @@ def interfaces() -> list[dict]:
         if not _real_iface(name):
             continue
         try:
+            if open(f"{base}/{name}/type").read().strip() != "1":
+                continue                # modem / raw IP link: no MAC to change
             mac = open(f"{base}/{name}/address").read().strip()
         except OSError:
             mac = "??"
@@ -383,13 +392,8 @@ user_pref("privacy.firstparty.isolate", true);
 def harden_firefox() -> tuple[int, str]:
     """Write a hardening user.js (WebRTC off, resistFingerprinting) into every
     Firefox profile found. Best-effort; Tor Browser is still recommended."""
-    import glob
-    roots = glob.glob(os.path.expanduser("~/.mozilla/firefox/*")) \
-        + glob.glob(os.path.expanduser("~/.librewolf/*"))
     done = 0
-    for prof in roots:
-        if not os.path.isdir(prof) or not os.path.exists(os.path.join(prof, "prefs.js")):
-            continue
+    for prof in _ff_profiles():
         uj = os.path.join(prof, "user.js")
         try:
             existing = open(uj).read() if os.path.exists(uj) else ""
@@ -428,6 +432,9 @@ user_pref("browser.download.manager.addToRecentDocs", false);
 // <<< HAWKOPSEC-WIPE <<<
 """
 
+# Runs a command and removes its throw-away profile even if HawkOpsec was closed.
+_SELF_CLEAN = ["sh", "-c", '"$@"; rm -rf -- "$0"']
+
 AMNESIC_PREFS = FF_PREFS + FF_WIPE + """
 user_pref("browser.privatebrowsing.autostart", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
@@ -443,7 +450,7 @@ user_pref("network.http.referer.XOriginPolicy", 2);
 user_pref("media.navigator.enabled", false);
 """
 
-FF_ROOTS = ("~/.mozilla/firefox/*", "~/.librewolf/*",
+FF_ROOTS = ("~/.mozilla/firefox/*", "~/.config/mozilla/firefox/*", "~/.librewolf/*",
             "~/snap/firefox/common/.mozilla/firefox/*",
             "~/.var/app/org.mozilla.firefox/.mozilla/firefox/*")
 CHROMIUM_ROOTS = ("~/snap/chromium/common/chromium", "~/.config/chromium", "~/.config/google-chrome", "~/.config/BraveSoftware/Brave-Browser",
@@ -527,7 +534,7 @@ def launch_amnesic_browser() -> tuple[int, str]:
         cmd = cmd[:2] + [f"--filesystem={prof}"] + cmd[2:]
     cmd = cmd + ["--no-remote", "--new-instance", "--profile", prof, "--private-window"]
     try:
-        proc = subprocess.Popen(cmd, start_new_session=True, env=env,
+        proc = subprocess.Popen(_SELF_CLEAN + [prof] + cmd, start_new_session=True, env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         shutil.rmtree(prof, ignore_errors=True)
@@ -682,7 +689,7 @@ def list_apps() -> list[tuple[str, list[str]]]:
                 argv = [a for a in shlex.split(e.get("Exec", "")) if not a.startswith("%")]
             except (configparser.Error, KeyError, ValueError, OSError):
                 continue
-            if not argv or e.get("NoDisplay", "") == "true" or e.get("Terminal", "") == "true":
+            if not argv or e.get("NoDisplay", "") == "true" or e.get("Hidden", "") == "true" or e.get("Terminal", "") == "true":
                 continue
             exe = shutil.which(argv[0])
             # snaps switch groups on their own, so the rules could not hold them
@@ -705,6 +712,11 @@ def _is_running(names) -> bool:
         except OSError:
             pass
     return False
+
+
+def _group_pids(gid) -> set:
+    r = subprocess.run(["pgrep", "-G", str(gid)], capture_output=True, text=True)
+    return set(r.stdout.split())
 
 
 def launch_app_tor(argv) -> tuple[int, str]:
@@ -730,8 +742,11 @@ def launch_app_tor(argv) -> tuple[int, str]:
     elif _is_running({base[:15], os.path.basename(os.path.realpath(shutil.which(argv[0]) or base))[:15]}):
         # a second start would just hand over to the instance outside the group
         return 1, "This app is already running — close it first."
+    run = shlex.join(argv)
+    run = f"{run}; rm -rf -- {shlex.quote(prof)}" if prof else "exec " + run
+    before = _group_pids(gid)
     try:
-        proc = subprocess.Popen(["sg", APP_GROUP, "-c", "exec " + shlex.join(argv)],
+        proc = subprocess.Popen(["sg", APP_GROUP, "-c", run],
                                 start_new_session=True, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
@@ -742,8 +757,7 @@ def launch_app_tor(argv) -> tuple[int, str]:
         if prof: shutil.rmtree(prof, ignore_errors=True)
     threading.Thread(target=_reap, daemon=True).start()
     time.sleep(2)
-    r = subprocess.run(["pgrep", "-G", str(gid)], capture_output=True)
-    if r.returncode != 0:
+    if not _group_pids(gid) - before:
         return 1, "The app did not stay in the Tor group — it is NOT protected."
     return 0, f"{base} -> Tor"
 
@@ -802,7 +816,7 @@ def strip_metadata(paths) -> tuple[int, str]:
         r = subprocess.run(tool(p), capture_output=True, text=True)
         if r.returncode == 0:
             n += 1
-    return 0, f"metadata stripped from {n}/{len(paths)} file(s)"
+    return int(n < len(paths)), f"metadata stripped from {n}/{len(paths)} file(s)"
 
 
 def secure_delete(paths) -> tuple[int, str]:
@@ -821,7 +835,7 @@ def secure_delete(paths) -> tuple[int, str]:
             r = subprocess.run(["shred", "-u", "-z", "-n", "3", p], capture_output=True)
             if r.returncode == 0:
                 n += 1
-    return 0, f"securely deleted {n}/{len(paths)} item(s)"
+    return int(n < len(paths)), f"securely deleted {n}/{len(paths)} item(s)"
 
 
 def read_log(lines: int = 400) -> str:

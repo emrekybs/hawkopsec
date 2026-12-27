@@ -39,6 +39,59 @@ class Reset(unittest.TestCase):
         self.assertEqual(set(m.load_state()), {"mode", "boot_id"})
 
 
+    def test_kernel_values_return_but_foreign_changes_stay(self):
+        m = load_helper(); live = {"net.ipv4.ip_forward": "1", "kernel.yama.ptrace_scope": "1"}
+        body = dict(ln.split("=") for ln in m.SYSCTL_BODY.splitlines() if "=" in ln)
+
+        def run(c, input_text=None):
+            if c[:2] == ["sysctl", "-n"]: return (0, live[c[2]]) if c[2] in live else (1, "")
+            if c[:2] == ["sysctl", "--system"] and os.path.exists(m.SYSCTL_FILE):
+                live.update({k: body[k] for k in live})
+            if c[:2] == ["sysctl", "-w"]: live.update([c[2].split("=")])
+            return 0, ""
+        m.run = run; m.harden_sysctl()
+        self.assertEqual(live, {"net.ipv4.ip_forward": "0", "kernel.yama.ptrace_scope": "2"})
+        live["net.ipv4.ip_forward"] = "7"                  # somebody else changed it
+        m.unharden_sysctl()
+        self.assertEqual(live, {"net.ipv4.ip_forward": "7", "kernel.yama.ptrace_scope": "1"})
+
+    def test_ipv6_that_was_off_before_stays_off(self):
+        for before, reenabled in (("1", False), ("0", True)):
+            m = load_helper(); real = m.run
+            m.run = lambda c, input_text=None: (0, before) if c[:2] == ["sysctl", "-n"] else real(c, input_text)
+            m.ipv6_off(); m.calls.clear(); m.reset_all()
+            self.assertEqual(any("disable_ipv6=0" in c for c in m.calls), reenabled)
+
+    def test_failed_swapoff_is_not_reported_as_done(self):
+        m = load_helper(); m.run = lambda c, input_text=None: (int(c[0] == "swapoff"), "")
+        self.assertEqual(m.swap_off(), 1); self.assertFalse(m.load_state().get("swap_off"))
+
+
+class Panic(unittest.TestCase):
+    def test_does_not_wait_for_a_running_action(self):
+        import fcntl, sys, time
+        m = load_helper(); held = open(m.STATE_DIR + "/.lock", "w"); fcntl.flock(held, fcntl.LOCK_EX)
+        cut = []; real = m.run
+
+        def run(c, input_text=None):
+            if input_text and "hawkopsec_panic" in input_text: cut.append(time.time())
+            return real(c, input_text)
+        m.run = run; m.sync_units = lambda: None; start = time.time()
+        with mock.patch.object(sys, "argv", ["helper", "panic"]), mock.patch.object(m.os, "geteuid", lambda: 0):
+            self.assertEqual(m.main(), 0)
+        self.assertLess(cut[0] - start, 0.5); self.assertLess(time.time() - start, 5)
+        self.assertTrue(m.load_state()["panic"]); held.close(); m._lock_file.close()
+
+    def test_survives_a_reset_that_was_already_running(self):
+        m = load_helper(); m.save_state({"sysctl": True})
+        m.unharden_sysctl = lambda: m.flag("panic", True)       # pressed in the middle of the reset
+        m.reset_all(); self.assertTrue(m.load_state().get("panic"))
+        m.reset_all(); self.assertFalse(m.load_state().get("panic"))
+
+    def test_kills_firefox_under_its_real_process_name(self):
+        m = load_helper(); m.panic(); self.assertIn("pkill -9 -x firefox-bin", m.calls)
+
+
 class Tor(unittest.TestCase):
     def on(self):
         m = load_helper(); put(m.RESOLV, "nameserver 192.168.1.1\n"); put(m.TORRC, "Log notice syslog\n")

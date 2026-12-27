@@ -2,6 +2,7 @@
 import json
 
 from PyQt6.QtCore import Qt
+from PyQt6 import sip
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QComboBox, QScrollArea, QFileDialog, QPlainTextEdit, QDialog,
@@ -159,6 +160,7 @@ class DashboardPanel(QScrollArea):
             self.win.run_action("End panic", "panic-clear", force=True); return
         if self.win.confirm(tr("Panic"),
                             tr("Cut all network, kill sensitive apps and drop caches now?")):
+            self.win.cancel_sequence()
             self.win.clear_clipboard(quiet=True)
             self.win.run_action("Panic", "panic", force=True)
 
@@ -183,7 +185,7 @@ class DashboardPanel(QScrollArea):
         else:
             rs = backend.resolvers()
             self.cells["dns"].set_state(rs[0] if rs else "System", T.PARTIAL)
-        on = bool(st.get("firewall") or tor)
+        on = bool(st.get("firewall"))       # Tor mode alone does not filter inbound
         self.cells["fw"].set_state("Active" if on else "Off", T.SECURED if on else T.EXPOSED)
         v6 = backend.ipv6_disabled()
         self.cells["v6"].set_state("Disabled" if v6 else "Enabled",
@@ -574,7 +576,7 @@ class AuditPanel(QScrollArea):
         self.win.log(tr("Saved ISP fingerprint deleted."), "info")
 
     def run(self):
-        if self._running:
+        if sip.isdeleted(self) or self._running:
             return
         self._running = True
         self.run_btn.setEnabled(False)
@@ -586,6 +588,7 @@ class AuditPanel(QScrollArea):
                               on_done=self._done, quiet=True)
 
     def _done(self, rc, out):
+        if sip.isdeleted(self): return       # language was switched meanwhile
         self._running = False
         self.run_btn.setEnabled(True)
         try:

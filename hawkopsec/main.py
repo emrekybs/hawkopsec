@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
 
 from . import theme as T
 from . import backend
-from .i18n import tr, lang, set_lang, load_lang, mode_label
+from .i18n import tr, tr_msg, lang, set_lang, load_lang, mode_label
 from .panels import (
     DashboardPanel, NetworkPanel, IdentityPanel, HardeningPanel, TracesPanel,
     ActivityPanel, AuditPanel, MODE_DESC,
@@ -287,7 +287,7 @@ class MainWindow(QMainWindow):
             if tail.startswith("[") and "] " in tail[:12]:
                 tail = tail.split("] ", 1)[1]          # drop helper's own timestamp
             self.log((f"✓ {tr(label)}" if rc == 0 else f"✗ {tr(label)}")
-                     + (f" — {tr(tail)}" if tail else ""), "ok" if rc == 0 else "err")
+                     + (f" — {tr_msg(tail)}" if tail else ""), "ok" if rc == 0 else "err")
         self.refresh_now()
         if on_done: on_done(rc, out)
 
@@ -314,6 +314,10 @@ class MainWindow(QMainWindow):
         self._queue = list(seq)
         self._seq_done = on_complete
         self._seq_next()
+
+    def cancel_sequence(self):
+        """Panic: the running step ends on its own, nothing after it starts."""
+        if getattr(self, "_seq_running", False): self._queue = []; self._seq_done = None
 
     def _seq_next(self, rc=None, out=""):
         if rc is not None and rc != 0:
