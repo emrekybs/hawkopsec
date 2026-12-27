@@ -216,6 +216,10 @@ def check_ipv6_leak(state):
         return _c("ipv6_leak", "leak", "IPv6 leak", WARN if tor_on else INFO,
                   "Global IPv6 present on {ifs} but outbound IPv6 is blocked.",
                   ifs=", ".join(sorted(set(addrs))))
+    if not tor_on and not any(n.startswith(VPN_PREFIXES) for n in os.listdir("/sys/class/net")):
+        return _c("ipv6_leak", "leak", "IPv6 leak", WARN,
+                  "Websites also see your IPv6 address {ip6}. Disable IPv6 if you do not need it.",
+                  ip6=ip6)
     return _c("ipv6_leak", "leak", "IPv6 leak", FAIL if tor_on else WARN,
               "IPv6 traffic bypasses Tor/VPN and exposes {ip6}. Disable IPv6.",
               ip6=ip6)
@@ -343,7 +347,7 @@ def check_webrtc_leak(state, ipres):
 def check_public_iface():
     """WebRTC 'host' candidates list every local address. A public IP directly
     on an interface (no NAT) is handed to every site that asks."""
-    pub = []
+    pub = {}                       # IPv6 privacy addresses pile up: one per interface is enough
     try:
         rc, out = _run(["ip", "-o", "addr"])
         for ln in out.splitlines():
@@ -351,13 +355,14 @@ def check_public_iface():
             if len(p) >= 4 and p[2] in ("inet", "inet6"):
                 ip = p[3].split("/")[0]
                 if not _is_private(ip) and p[1] != "lo" and not p[1].startswith(VPN_PREFIXES):
-                    pub.append(f"{ip} ({p[1]})")
+                    pub.setdefault((p[1], p[2]), []).append(ip)
     except Exception:
         pass
     if pub:
         return _c("pub_iface", "leak", "Local addresses", WARN,
                   "Public address directly on an interface: {ips}. WebRTC host "
-                  "candidates hand it to websites.", ips=", ".join(pub))
+                  "candidates hand it to websites.", ips=", ".join(
+                      f"{v[0]} ({i}{f', +{len(v) - 1}' if len(v) > 1 else ''})" for (i, _), v in pub.items()))
     return _c("pub_iface", "leak", "Local addresses", PASS,
               "All local addresses are private (behind NAT).")
 
@@ -610,7 +615,7 @@ def check_listeners():
                 found.add(f"{port}{'/' + name if name else ''}")
     if not found:
         return _c("listen", "preflight", "Open ports", PASS,
-                  "No service listens on a network interface.")
+                  "No TCP service listens on a network interface.")
     return _c("listen", "preflight", "Open ports", WARN,
               "Services reachable from the network: {ports}",
               ports=", ".join(sorted(found, key=lambda x: int(x.split('/')[0]))))
@@ -632,10 +637,12 @@ def check_identity_apps():
 
 def check_webcam(state):
     cams = glob.glob("/dev/video*")
+    # one camera registers several device nodes; count the hardware behind them
+    cams = {os.path.realpath(f"/sys/class/video4linux/{os.path.basename(c)}/device/..") for c in cams}
     if not cams:
         return _c("cam", "preflight", "Webcam", PASS, "No camera device available.")
     return _c("cam", "preflight", "Webcam", WARN,
-              "{n} camera device(s) active. Disable the webcam or cover it.", n=len(cams))
+              "{n} camera(s) active. Disable the webcam or cover it.", n=len(cams))
 
 
 def check_disk_crypto():

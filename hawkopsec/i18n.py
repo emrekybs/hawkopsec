@@ -240,14 +240,14 @@ TR = {
         "Donanım MAC adresi yerel ağa / Wi-Fi sahibine görünüyor.",
     "Inbound default-deny is active.": "Gelen trafiği reddetme kuralı etkin.",
     "No HawkOpsec firewall is active.": "HawkOpsec güvenlik duvarı etkin değil.",
-    "No service listens on a network interface.": "Ağ arayüzünü dinleyen servis yok.",
+    "No TCP service listens on a network interface.": "Ağ arayüzünü dinleyen TCP servisi yok.",
     "Services reachable from the network: {ports}": "Ağdan erişilebilen servisler: {ports}",
     "Close these before the session: {apps}": "Oturumdan önce bunları kapat: {apps}",
     "No messenger / sync / remote-desktop app is running.":
         "Mesajlaşma / eşitleme / uzak masaüstü uygulaması çalışmıyor.",
     "No camera device available.": "Kullanılabilir kamera aygıtı yok.",
-    "{n} camera device(s) active. Disable the webcam or cover it.":
-        "{n} kamera aygıtı etkin. Kamerayı kapat ya da üstünü kapat.",
+    "{n} camera(s) active. Disable the webcam or cover it.":
+        "{n} kamera etkin. Kamerayı kapat ya da üstünü kapat.",
     "A LUKS/dm-crypt volume is in use.": "LUKS/dm-crypt şifreli birim kullanılıyor.",
     "No encrypted volume found — a seized disk exposes everything.":
         "Şifreli birim bulunamadı — el konulan bir disk her şeyi açığa çıkarır.",
@@ -357,6 +357,9 @@ TR = {
     "Profile stopped: a step failed. Nothing else was applied — use Reset system to undo the finished steps.":
         "Profil durduruldu: bir adım başarısız oldu. Sonraki adımlar uygulanmadı — tamamlananları geri almak için “Sistemi sıfırla”yı kullan.",
     "No leaks found.": "Sızıntı bulunmadı.", "{n} leak(s) found.": "{n} sızıntı bulundu.",
+
+    "Websites also see your IPv6 address {ip6}. Disable IPv6 if you do not need it.":
+        "Siteler IPv6 adresini de görüyor: {ip6}. Gerekmiyorsa IPv6'yı kapat.",
 
     # ---- v2.2 -------------------------------------------------------------
     "New Tor circuit": "Yeni Tor devresi", "New circuit": "Devreyi yenile",

@@ -13,7 +13,7 @@ Usage:  hawkopsec-helper <verb> [args...]
 """
 import json, os, re, shutil, subprocess, sys, time, random, secrets, pwd, glob
 
-VERSION = "2.2.1"              # must match the package; the GUI offers an update when older
+VERSION = "2.2.2"              # must match the package; the GUI offers an update when older
 
 STATE_DIR  = "/var/lib/hawkopsec"
 BACKUP_DIR = os.path.join(STATE_DIR, "backup")
