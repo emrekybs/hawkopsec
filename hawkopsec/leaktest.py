@@ -5,6 +5,7 @@ hawkopsec-leaktest — the GUI's leak test in the terminal (no Qt needed).
     hawkopsec-leaktest            # leak tests: IP, DNS, IPv6, WebRTC/STUN, kill-switch …
     hawkopsec-leaktest --all      # + dark-web pre-flight checklist
     hawkopsec-leaktest --json     # machine-readable output
+    hawkopsec-leaktest --watch    # keep checking in Tor mode, notify on a leak
     hawkopsec-leaktest --lang tr  # Turkish output (default: the GUI's language)
 
 Exit code: 0 = no failures, 1 = at least one FAIL, 2 = interrupted.
@@ -12,8 +13,9 @@ Exit code: 0 = no failures, 1 = at least one FAIL, 2 = interrupted.
 import argparse
 import json
 import sys
+import time
 
-from . import audit, i18n
+from . import audit, backend, i18n
 from .i18n import tr
 
 
@@ -38,11 +40,33 @@ def _detail(c):
         return c["detail"]
 
 
+def watch(interval=60):
+    """One notification per new problem, one when everything is fine again."""
+    known, n = set(), 0
+    while True:
+        try:
+            bad = audit.watch_once(full=n % 5 == 0 or bool(known))
+        except Exception as e:                 # a watchdog must not die on a hiccup
+            print(f"watch: {e}", file=sys.stderr, flush=True); bad = None
+        if bad is not None:
+            now = {c["id"] for c in bad}
+            for c in bad:
+                if c["id"] not in known:
+                    print(f"{time.strftime('%H:%M:%S')} {tr(c['title'])}: {_detail(c)}", flush=True)
+                    backend.notify(tr("Leak detected"), f"{tr(c['title'])}: {_detail(c)}")
+            if known and not now and backend.read_state().get("tor"):
+                backend.notify("HawkOpsec", tr("The leak is gone — Tor routing works again."))
+            known = now
+        n += 1
+        time.sleep(interval)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hawkopsec-leaktest",
                                  description="DNS / IP / IPv6 / WebRTC leak test and dark-web pre-flight")
     ap.add_argument("--all", action="store_true", help="include the dark-web pre-flight checklist")
     ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--watch", action="store_true", help="watch for leaks while Tor routing is on")
     ap.add_argument("--no-color", action="store_true", help="plain output")
     ap.add_argument("--lang", choices=("en", "tr"), help="output language")
     a = ap.parse_args(argv)
@@ -53,6 +77,9 @@ def main(argv=None):
     if a.no_color or a.json or not sys.stdout.isatty():
         C.on = False
 
+    if a.watch:
+        try: watch()
+        except KeyboardInterrupt: return 0
     if not a.json:
         print(C.w("1;36", "\n  HawkOpsec — " + tr("Leak test")))
         print(C.w("2", "  " + tr("Takes 10–30 seconds; uses bash.ws for the DNS test.")) + "\n")

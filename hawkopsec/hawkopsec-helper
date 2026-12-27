@@ -11,7 +11,7 @@ after a reboot.
 
 Usage:  hawkopsec-helper <verb> [args...]
 """
-import json, os, shutil, subprocess, sys, time, random, secrets, pwd, glob
+import json, os, re, shutil, subprocess, sys, time, random, secrets, pwd, glob
 
 STATE_DIR  = "/var/lib/hawkopsec"
 BACKUP_DIR = os.path.join(STATE_DIR, "backup")
@@ -23,10 +23,17 @@ TORRC  = "/etc/tor/torrc"
 RESOLV = "/etc/resolv.conf"
 LAN_NETS = "192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12"
 
+ONION_NET = "10.192.0.0/10"     # Tor maps .onion names here (VirtualAddrNetworkIPv4)
+DNS_PORT  = 9053                # not 5353: avahi/mDNS already owns that one
+CTL_PORT  = 9061
+APP_GROUP = "hawkopsec-tor"     # processes in this group may only talk through Tor
+BRIDGE_FILE = os.path.join(STATE_DIR, "bridges")   # root-only, bridges are private
+
 PANIC_KILL = ["firefox", "firefox-esr", "firefox.real", "librewolf", "brave", "vivaldi-bin",
               "chrome", "chromium", "chromium-browser",
               "thunderbird", "signal-desktop", "telegram-desktop", "keepassxc",
-              "slack", "discord", "element-desktop"]
+              "slack", "discord", "element-desktop", "Telegram", "Discord",
+              "msedge", "opera"]
 TELE_SVCS  = ["apport.service", "whoopsie.service"]   # Ubuntu; ignored if absent
 
 DNS_RESOLVERS = {
@@ -67,10 +74,21 @@ def load_state():
     except (OSError, json.JSONDecodeError): return {}
 
 
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f: return f.read().strip()
+    except OSError: return ""
+
+
 def save_state(st):
+    """Atomic: a crash half-way must never lose the record of the originals."""
     ensure_dirs()
-    with open(STATE_FILE, "w") as f: json.dump(st, f, indent=2)
-    os.chmod(STATE_FILE, 0o644)
+    st["boot_id"] = boot_id()
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=2); f.flush(); os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE_FILE)
 
 
 def flag(key, value=None):
@@ -95,16 +113,18 @@ def backup_file(path):
 
 
 def restore_file(path):
+    """Put the original back. Raises OSError on failure and then keeps the
+    backup entry, so the restore can be retried."""
     st = load_state(); meta = st.get("_backups", {}).get(path)
     if not meta: return
-    try:
-        if os.path.islink(path) or os.path.isfile(path): os.remove(path)
-    except OSError: pass
-    if meta.get("absent"): pass
-    elif meta.get("symlink"):
-        try: os.symlink(meta["symlink"], path)
-        except OSError: pass
-    elif os.path.exists(meta["backup"]): shutil.copy2(meta["backup"], path)
+    if meta.get("absent"):
+        if os.path.lexists(path): os.remove(path)
+    else:
+        tmp = path + ".hawkopsec-tmp"
+        if os.path.lexists(tmp): os.remove(tmp)
+        if meta.get("symlink"): os.symlink(meta["symlink"], tmp)
+        else: shutil.copy2(meta["backup"], tmp)
+        os.replace(tmp, path)
     st["_backups"].pop(path, None); save_state(st)
 
 
@@ -141,20 +161,37 @@ def net_ifaces():
 # --------------------------------------------------------------------------- #
 #  TOR transparent proxy + kill-switch
 # --------------------------------------------------------------------------- #
-def tor_nft():
+def _fresh(*tables):
+    """Create-then-delete, so (re)loading a table is atomic and never duplicates rules."""
+    return "".join(f"table {t}\ndelete table {t}\n" for t in tables)
+
+
+def full_tunnel_vpn():
+    """Name of the VPN interface that carries the default route, if any."""
+    _, o = run(["ip", "-4", "route", "get", "1.1.1.1"])
+    m = re.search(r"\bdev (\S+)", o)
+    n = m.group(1) if m else ""
+    return n if n.startswith(("wg", "tun", "proton", "mullvad", "nordlynx", "ipsec")) else ""
+
+
+def tor_nft(vpn=""):
+    """Order matters: DNS and .onion are captured BEFORE the LAN exception,
+    otherwise queries to the router and 10.192/10 would leave outside Tor.
+    There is no blanket 'established' rule: connections opened before Tor was
+    enabled must die. Only the VPN's own tunnel packets may continue."""
     u = tor_user()
-    return f"""
+    tunnel = f'    oifname != "{vpn}" ct state established,related accept\n' if vpn else ""
+    return _fresh("ip hawkopsec_tor", "ip hawkopsec_torfw", "ip6 hawkopsec_tor6") + f"""
 table ip hawkopsec_tor {{
   chain output {{
     type nat hook output priority -100; policy accept;
     meta skuid {u} return
-    ip daddr 127.0.0.0/8 udp dport 53 redirect to :5353
-    ip daddr 127.0.0.0/8 tcp dport 53 redirect to :5353
+    udp dport 53 redirect to :{DNS_PORT}
+    tcp dport 53 redirect to :{DNS_PORT}
+    ip daddr {ONION_NET} meta l4proto tcp redirect to :9040
     oif lo return
     ip daddr 127.0.0.0/8 return
     ip daddr {{ {LAN_NETS} }} return
-    udp dport 53 redirect to :5353
-    tcp dport 53 redirect to :5353
     meta l4proto tcp redirect to :9040
   }}
 }}
@@ -163,9 +200,12 @@ table ip hawkopsec_torfw {{
     type filter hook output priority 0; policy drop;
     meta skuid {u} accept
     oif lo accept
-    ct state established,related accept
     ip daddr 127.0.0.1 accept
+    ip daddr {ONION_NET} drop
     ip daddr {{ {LAN_NETS} }} accept
+{tunnel}  }}
+  chain forward {{
+    type filter hook forward priority 0; policy drop;
   }}
 }}
 table ip6 hawkopsec_tor6 {{
@@ -184,36 +224,84 @@ table ip6 hawkopsec_tor6 {{
 """
 
 
-def tor_on():
-    if not have("tor"): log("ERROR: tor not installed (pacman -S tor)"); return 1
-    if not have("nft"): log("ERROR: nftables not installed (pacman -S nftables)"); return 1
-    backup_file(TORRC); backup_file(RESOLV)
-    st = load_state()
-    if "tor_prev" not in st:
-        _, en = run(["systemctl", "is-enabled", "tor"])
-        _, act = run(["systemctl", "is-active", "tor"])
-        _, ract = run(["systemctl", "is-active", "systemd-resolved"])
-        st["tor_prev"] = {"enabled": en.strip() in ("enabled", "enabled-runtime"),
-                          "active": act.strip() == "active",
-                          "resolved": ract.strip() == "active"}
-        save_state(st)
-    txt = open(TORRC).read() if os.path.exists(TORRC) else ""
-    if TOR_A not in txt:
-        write_file(TORRC, txt + f"\n{TOR_A}\n"
-                   "VirtualAddrNetworkIPv4 10.192.0.0/10\n"
-                   "AutomapHostsOnResolve 1\n"
-                   "TransPort 127.0.0.1:9040 IsolateClientAddr IsolateClientProtocol IsolateDestAddr IsolateDestPort\n"
-                   "DNSPort 127.0.0.1:5353\n"
-                   "SocksPort 127.0.0.1:9050 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth\n"
-                   f"{TOR_B}\n")
-    log("starting Tor service ...")
-    t_start = time.time() - 2
-    rc, _ = run(["systemctl", "enable", "--now", "tor"])
-    if rc != 0:
-        run(["systemctl", "enable", "--now", "tor@default"])
-    run(["systemctl", "restart", "tor"]) if rc == 0 else run(["systemctl", "restart", "tor@default"])
-    # wait until Tor's TransPort is actually listening, else we'd cut the network
+def app_nft(gid):
+    """Per-app Tor: sockets of APP_GROUP reach Tor or nothing at all."""
+    return _fresh("ip hawkopsec_app", "inet hawkopsec_appfw") + f"""
+table ip hawkopsec_app {{
+  chain output {{
+    type nat hook output priority -101; policy accept;
+    meta skgid != {gid} return
+    udp dport 53 redirect to :{DNS_PORT}
+    tcp dport 53 redirect to :{DNS_PORT}
+    ip daddr 127.0.0.0/8 return
+    meta l4proto tcp redirect to :9040
+  }}
+}}
+table inet hawkopsec_appfw {{
+  chain only_tor {{
+    oif lo accept
+    ip daddr 127.0.0.1 accept
+    drop
+  }}
+  chain output {{
+    type filter hook output priority -1; policy accept;
+    meta skgid {gid} jump only_tor
+  }}
+}}
+"""
+
+
+# ---- torrc block, bridges, service ---------------------------------------- #
+BRIDGE_RE = re.compile(
+    r"^(?:obfs4 )?(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):\d{1,5}"
+    r"(?: [0-9A-Fa-f]{40})?(?: [A-Za-z0-9_-]+=[A-Za-z0-9+/=_.,:-]+)*$")
+
+
+def obfs4_binary():
+    return shutil.which("obfs4proxy") or shutil.which("lyrebird")
+
+
+def load_bridges():
+    try:
+        with open(BRIDGE_FILE) as f: return [ln for ln in f.read().splitlines() if ln]
+    except OSError: return []
+
+
+def torrc_strip(txt):
+    if TOR_A not in txt: return txt
+    pre, rest = txt.split(TOR_A, 1)
+    post = rest.split(TOR_B, 1)[1] if TOR_B in rest else ""
+    return pre.rstrip() + "\n" + post.lstrip()
+
+
+def torrc_block(user_part=""):
+    own_socks = re.search(r"(?mi)^\s*SocksPort\s+(?:127\.0\.0\.1:|localhost:)?9050\b", user_part)
+    lines = ["VirtualAddrNetworkIPv4 " + ONION_NET, "AutomapHostsOnResolve 1",
+             "TransPort 127.0.0.1:9040 IsolateClientAddr IsolateClientProtocol IsolateDestAddr IsolateDestPort",
+             f"DNSPort 127.0.0.1:{DNS_PORT}",
+             f"ControlPort 127.0.0.1:{CTL_PORT}", "CookieAuthentication 1"]
+    if not own_socks:
+        lines.append("SocksPort 127.0.0.1:9050 IsolateDestAddr IsolateDestPort IsolateSOCKSAuth")
+    br = load_bridges()
+    if br:
+        lines.append("UseBridges 1")
+        if any(b.startswith("obfs4 ") for b in br) and obfs4_binary():
+            lines.append("ClientTransportPlugin obfs4 exec " + obfs4_binary())
+        lines += ["Bridge " + b for b in br]
+    return f"\n{TOR_A}\n" + "\n".join(lines) + f"\n{TOR_B}\n"
+
+
+def torrc_write():
+    txt = ""
+    if os.path.exists(TORRC):
+        with open(TORRC) as f: txt = torrc_strip(f.read())
+    write_file(TORRC, txt + torrc_block(txt))
+
+
+def tor_wait():
+    """True once TransPort listens; then wait (bounded) for the bootstrap."""
     import socket
+    t_start = time.time() - 2
     up = False
     for _ in range(40):
         sk = socket.socket(); sk.settimeout(0.4)
@@ -222,14 +310,9 @@ def tor_on():
         except OSError:
             time.sleep(0.5)
         finally:
-            try: sk.close()
-            except OSError: pass
+            sk.close()
         if up: break
-    if not up:
-        log("ERROR: Tor did not come up (TransPort 9040). Rolling back; network intact. "
-            "Check: systemctl status tor")
-        tor_off()
-        return 1
+    if not up: return False
     # TransPort opens long before circuits exist — wait for "Bootstrapped 100%"
     # so the first IP check after enabling Tor doesn't fail with a timeout.
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_start))
@@ -244,13 +327,79 @@ def tor_on():
         time.sleep(1)
     log("Tor is up." if boot else
         "Tor port is open but bootstrap not confirmed yet — circuits may take a moment.")
+    return True
+
+
+def tor_service_up():
+    """Configure and start Tor; shared by system-wide and per-app routing."""
+    if not have("tor"): log("ERROR: tor not installed (apt install tor / pacman -S tor)"); return 1
+    if not have("nft"): log("ERROR: nftables not installed (apt install nftables / pacman -S nftables)"); return 1
+    backup_file(TORRC)
+    st = load_state()
+    if "tor_prev" not in st:
+        _, en = run(["systemctl", "is-enabled", "tor"])
+        _, act = run(["systemctl", "is-active", "tor"])
+        _, ract = run(["systemctl", "is-active", "systemd-resolved"])
+        st["tor_prev"] = {"enabled": en.strip() in ("enabled", "enabled-runtime"),
+                          "active": act.strip() == "active",
+                          "resolved": ract.strip() == "active"}
+        save_state(st)
+    torrc_write()
+    log("starting Tor service ...")
+    rc, _ = run(["systemctl", "enable", "--now", "tor"])
+    if rc != 0: run(["systemctl", "enable", "--now", "tor@default"])
+    tor_restart()
+    if tor_wait(): return 0
+    log("ERROR: Tor did not come up (TransPort 9040). Rolling back; network intact. "
+        "Check: systemctl status tor")
+    return 1
+
+
+def _torrc_original(txt):
+    """Byte-for-byte original if nobody edited torrc meanwhile; else keep the edits."""
+    st = load_state(); meta = st.get("_backups", {}).get(TORRC)
+    if not meta: return
+    try:
+        with open(meta["backup"]) as f: same = f.read().split() == txt.split()
+    except (KeyError, OSError): same = not txt.strip()      # there was no torrc before
+    if same: restore_file(TORRC)
+    else: st["_backups"].pop(TORRC, None); save_state(st)
+
+
+def tor_service_down():
+    """Undo tor_service_up unless the other routing mode still needs Tor."""
+    st = load_state()
+    if st.get("tor") or st.get("app_tor"): return
+    ours = False
+    if os.path.exists(TORRC):
+        with open(TORRC) as f: txt = f.read()
+        if TOR_A in txt:
+            ours = True; txt = torrc_strip(txt); write_file(TORRC, txt)
+            _torrc_original(txt)
+    prev = st.get("tor_prev")
+    if prev is None:                       # nothing recorded: leave the service as it is
+        if ours: tor_restart()
+        return
+    if prev.get("active") or prev.get("enabled"):
+        tor_restart()                       # was in use before: keep it, drop our config
+        if not prev.get("enabled"): run(["systemctl", "disable", "tor"])
+    else:
+        run(["systemctl", "disable", "--now", "tor"])
+        run(["systemctl", "disable", "--now", "tor@default"])
+    st = load_state(); st.pop("tor_prev", None); save_state(st)
+
+
+def tor_on():
+    backup_file(RESOLV)
+    if tor_service_up() != 0:
+        tor_off(); return 1
     # systemd-resolved (nss-resolve) refuses .onion and would bypass resolv.conf;
     # stop it so glibc falls back to resolv.conf -> 127.0.0.1 -> Tor DNSPort.
     if load_state().get("tor_prev", {}).get("resolved"):
         run(["systemctl", "stop", "systemd-resolved"])
     if os.path.islink(RESOLV): os.remove(RESOLV)
     write_file(RESOLV, "# HawkOpsec: DNS via Tor\nnameserver 127.0.0.1\n")
-    rc, o = run(["nft", "-f", "-"], input_text=tor_nft())
+    rc, o = run(["nft", "-f", "-"], input_text=tor_nft(full_tunnel_vpn()))
     if rc != 0:
         log("nft error, rolling back: " + o)
         tor_off()
@@ -262,32 +411,129 @@ def tor_on():
 def tor_off():
     for t in ("ip hawkopsec_tor", "ip hawkopsec_torfw", "ip6 hawkopsec_tor6"):
         run(["nft", "delete", "table"] + t.split())
-    if os.path.exists(TORRC):
-        txt = open(TORRC).read()
-        if TOR_A in txt:
-            pre = txt.split(TOR_A)[0]
-            post = txt.split(TOR_B)[-1] if TOR_B in txt else ""
-            write_file(TORRC, pre.rstrip() + "\n" + post.lstrip())
     st = load_state(); prev = st.get("tor_prev", {})
+    st["tor"] = False; save_state(st)
     if prev.get("resolved") or st.get("dns"):
         run(["systemctl", "start", "systemd-resolved"])
     if st.get("dns") and os.path.exists(STUB):
         # DoT profile still active: point back at resolved, not at the pre-DoT file
-        try:
-            if os.path.lexists(RESOLV): os.remove(RESOLV)
-            os.symlink(STUB, RESOLV)
-        except OSError: pass
+        if os.path.lexists(RESOLV): os.remove(RESOLV)
+        os.symlink(STUB, RESOLV)
     else:
         restore_file(RESOLV)
-    if not prev or prev.get("active") or prev.get("enabled"):   # unknown (old state) -> keep
-        tor_restart()                       # was in use before: keep it, drop our config
-        if not prev.get("enabled"): run(["systemctl", "disable", "tor"])
-    else:
-        run(["systemctl", "disable", "--now", "tor"])
-        run(["systemctl", "disable", "--now", "tor@default"])
-    st = load_state(); st.pop("tor_prev", None); st["tor"] = False; save_state(st)
+    tor_service_down()
     log("TOR disabled, resolver restored.")
     return 0
+
+
+def tor_newnym():
+    """Ask Tor for fresh circuits (new exit IP) through its control port."""
+    import socket
+    if not (load_state().get("tor") or load_state().get("app_tor")):
+        log("Tor routing is off."); return 1
+    try:
+        with socket.create_connection(("127.0.0.1", CTL_PORT), 5) as s:
+            f = s.makefile("rw", encoding="latin-1", newline="\r\n")
+
+            def ask(cmd):
+                f.write(cmd + "\n"); f.flush(); out = []
+                while True:
+                    ln = f.readline()
+                    if not ln: raise OSError("control connection closed")
+                    out.append(ln.strip())
+                    if ln[3:4] == " ": return out
+            info = "\n".join(ask("PROTOCOLINFO 1"))
+            m = re.search(r'COOKIEFILE="([^"]+)"', info)
+            if not m: raise OSError("no cookie authentication")
+            with open(m.group(1), "rb") as c: cookie = c.read().hex()
+            if not ask("AUTHENTICATE " + cookie)[-1].startswith("250"): raise OSError("authentication refused")
+            if not ask("SIGNAL NEWNYM")[-1].startswith("250"): raise OSError("NEWNYM refused")
+    except OSError as e:
+        log(f"could not renew the Tor circuit: {e}"); return 1
+    log("New Tor circuit requested."); return 0
+
+
+def bridge_set(*lines):
+    """Validated strictly: these lines end up in a root-owned config file."""
+    clean = []
+    for ln in lines:
+        ln = " ".join(ln.split())
+        if ln.lower().startswith("bridge "): ln = ln[7:]
+        if not ln: continue
+        if len(ln) > 600 or not BRIDGE_RE.fullmatch(ln):
+            log("Invalid bridge line — only obfs4 and plain bridges are supported."); return 1
+        clean.append(ln)
+    if not clean: log("No bridge line given."); return 1
+    if any(b.startswith("obfs4 ") for b in clean) and not obfs4_binary():
+        log("obfs4proxy is not installed (apt install obfs4proxy)."); return 1
+    with open(os.open(BRIDGE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write("\n".join(clean) + "\n")
+    flag("bridges", len(clean))
+    return _tor_reconfigure("Tor bridges saved.")
+
+
+def bridge_off():
+    if os.path.exists(BRIDGE_FILE): os.remove(BRIDGE_FILE)
+    st = load_state(); st.pop("bridges", None); save_state(st)
+    return _tor_reconfigure("Tor bridges removed.")
+
+
+def _tor_reconfigure(msg):
+    st = load_state()
+    if st.get("tor") or st.get("app_tor"):      # kill-switch stays up meanwhile
+        torrc_write(); tor_restart()
+        if not tor_wait(): log("ERROR: Tor did not come up with this configuration."); return 1
+    log(msg); return 0
+
+
+# ---- per-app Tor ----------------------------------------------------------- #
+def _caller():
+    uid = os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")
+    try: return pwd.getpwuid(int(uid)).pw_name if uid else ""
+    except (KeyError, ValueError): return ""
+
+
+def nss_bypasses_dns():
+    """nss-resolve asks systemd-resolved over a socket, outside our rules."""
+    try:
+        with open("/etc/nsswitch.conf") as f:
+            return any(ln.split(":")[0].strip() == "hosts" and "resolve" in ln.split(":", 1)[1].split()
+                       for ln in f if ":" in ln)
+    except OSError: return False
+
+
+def _app_gid():
+    import grp
+    try: return grp.getgrnam(APP_GROUP).gr_gid
+    except KeyError: return None
+
+
+def app_tor_on():
+    user = _caller()
+    if not user: log("ERROR: could not determine the calling user."); return 1
+    if nss_bypasses_dns():
+        log("Per-app Tor is not safe here: DNS goes through nss-resolve and would leak. "
+            "Use system-wide Tor routing."); return 1
+    run(["groupadd", "-r", "-f", APP_GROUP])
+    rc, o = run(["usermod", "-a", "-G", APP_GROUP, user])
+    gid = _app_gid()
+    if rc != 0 or gid is None: log("ERROR: could not set up the Tor group. " + o.strip()); return 1
+    rc, o = run(["nft", "-f", "-"], input_text=app_nft(gid))      # rules first: fail closed
+    if rc != 0: log("nft error: " + o); app_tor_off(); return 1
+    if not load_state().get("tor") and tor_service_up() != 0:
+        app_tor_off(); return 1
+    flag("app_tor", True); log("Per-app Tor is ready."); return 0
+
+
+def app_tor_off():
+    gid = _app_gid()
+    if gid is not None: run(["pkill", "-9", "-G", str(gid)])     # they must not go direct
+    run(["nft", "delete", "table", "ip", "hawkopsec_app"])
+    run(["nft", "delete", "table", "inet", "hawkopsec_appfw"])
+    if gid is not None: run(["groupdel", APP_GROUP])
+    st = load_state(); st["app_tor"] = False; save_state(st)
+    tor_service_down()
+    log("Per-app Tor is off; apps started with it were closed."); return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -295,6 +541,16 @@ def tor_off():
 # --------------------------------------------------------------------------- #
 DNS_DROPIN = "/etc/systemd/resolved.conf.d/hawkopsec.conf"
 STUB = "/run/systemd/resolve/stub-resolv.conf"
+
+
+def dns_locked():
+    if not load_state().get("tor"): return False
+    log("Tor routing is on — DNS already goes through Tor. Turn Tor off first.")
+    return True
+
+
+def dns_set_verb(mode): return 1 if dns_locked() else dns_set(mode)
+def dns_restore_verb(): return 1 if dns_locked() else dns_restore()
 
 
 def dns_set(mode):
@@ -380,8 +636,7 @@ def hostname_random():
     st = load_state()
     if "hostname_orig" not in st:
         rc, cur = run(["hostnamectl", "--static", "hostname"])
-        st["hostname_orig"] = cur.strip() or (open("/etc/hostname").read().strip()
-                                              if os.path.exists("/etc/hostname") else "localhost")
+        st["hostname_orig"] = cur.strip() or os.uname().nodename
         save_state(st)
     new = "wks-" + "".join(random.choice("0123456789abcdef") for _ in range(6))
     run(["hostnamectl", "set-hostname", new]); flag("hostname", new)
@@ -482,6 +737,8 @@ def unharden_sysctl():
 def firewall_on():
     if not have("nft"): log("nftables missing"); return 1
     rules = """
+table inet hawkopsec_fw
+delete table inet hawkopsec_fw
 table inet hawkopsec_fw {
   chain input {
     type filter hook input priority 0; policy drop;
@@ -532,7 +789,7 @@ def telemetry_off():
     for svc in TELE_SVCS:
         rc, en = run(["systemctl", "is-enabled", svc])
         if "not-found" not in en:
-            prev[svc] = en.strip()
+            prev.setdefault(svc, en.strip())
             run(["systemctl", "disable", "--now", svc])
     save_state(st)
     backup_file(COREDUMP_DROPIN)
@@ -550,6 +807,7 @@ def telemetry_restore():
             run(["systemctl", "enable", "--now", svc])
     restore_file(COREDUMP_DROPIN); restore_file("/etc/default/apport")
     run(["systemctl", "daemon-reload"])
+    st = load_state()                 # restore_file() changed it
     st.pop("tele_prev", None); st.pop("telemetry", None); save_state(st)
     log("crash reporting restored."); return 0
 
@@ -560,7 +818,7 @@ def telemetry_restore():
 def bluetooth_off():
     st = load_state()
     rc, act = run(["systemctl", "is-active", "bluetooth.service"])
-    st["bt_was_active"] = (act.strip() == "active"); save_state(st)
+    st.setdefault("bt_was_active", act.strip() == "active"); save_state(st)
     run(["rfkill", "block", "bluetooth"])
     run(["systemctl", "stop", "bluetooth.service"])
     flag("bluetooth_off", True); log("Bluetooth blocked."); return 0
@@ -587,7 +845,7 @@ def usb_lock():
     st = load_state(); prev = st.setdefault("usb_prev", {})
     for f in glob.glob("/sys/bus/usb/devices/usb*/authorized_default"):
         try:
-            prev[f] = open(f).read().strip()
+            prev.setdefault(f, open(f).read().strip())
             with open(f, "w") as h: h.write("0")
         except OSError: pass
     save_state(st); flag("usb_lock", True)
@@ -613,6 +871,7 @@ def webcam_off():
                "blacklist uvcvideo\ninstall uvcvideo /bin/false\n")
     rc, o = run(["modprobe", "-r", "uvcvideo"])
     if rc != 0 and "not found" not in o and glob.glob("/dev/video*"):
+        os.remove(WEBCAM_CONF)          # nothing was disabled: leave no trace
         log("webcam driver is busy — close apps using the camera, then retry. " + o.strip())
         return 1
     flag("webcam_off", True); log("webcam disabled (uvcvideo unloaded + blocked)."); return 0
@@ -660,7 +919,9 @@ def ramwipe_on():
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "hawkopsec-ramwipe.service"])
     flag("ramwipe", True)
-    log("RAM wipe on shutdown ENABLED (cold-boot mitigation)."); return 0
+    if have("sdmem"): log("RAM wipe on shutdown ENABLED (cold-boot mitigation).")
+    else: log("Only caches and swap are cleared at shutdown — install 'secure-delete' (sdmem) to wipe RAM.")
+    return 0
 
 
 def ramwipe_off():
@@ -711,6 +972,8 @@ def journald_persistent():
 # --------------------------------------------------------------------------- #
 def panic():
     run(["nft", "-f", "-"], input_text="""
+table inet hawkopsec_panic
+delete table inet hawkopsec_panic
 table inet hawkopsec_panic {
   chain input {
     type filter hook input priority -300; policy drop;
@@ -726,7 +989,7 @@ table inet hawkopsec_panic {
 }
 """)
     for i in net_ifaces(): run(["ip", "link", "set", "dev", i, "down"])
-    for n in PANIC_KILL: run(["pkill", "-9", "-x", n])
+    for n in PANIC_KILL: run(["pkill", "-9", "-x", n[:15]])   # the kernel keeps 15 characters
     run(["sync"])
     try:
         with open("/proc/sys/vm/drop_caches", "w") as f: f.write("3\n")
@@ -752,7 +1015,9 @@ def reset_all():
     st = load_state()
     steps = [
         (panic_clear,         st.get("panic")),
-        (tor_off,             st.get("tor")),
+        (app_tor_off,         st.get("app_tor")),
+        (tor_off,             st.get("tor") or "tor_prev" in st),
+        (bridge_off,          st.get("bridges")),
         (dns_restore,         st.get("dns")),
         (firewall_off,        st.get("firewall")),
         (ipv6_on,             st.get("ipv6_off")),
@@ -770,10 +1035,12 @@ def reset_all():
         (tz_restore,          st.get("tz_orig")),
         (mac_restore_all,     st.get("mac_orig")),
     ]
+    failed = []
     for fn, cond in steps:
         try:
             if cond: fn()
-        except Exception as e: log(f"reset step error: {e}")
+        except Exception as e:
+            failed.append(fn.__name__); log(f"reset step error in {fn.__name__}: {e}")
     # Bring DNS / network back cleanly — but only if we actually touched them.
     # Restarting NetworkManager unconditionally dropped the link for a few
     # seconds after every BASELINE switch and broke the follow-up IP check.
@@ -781,6 +1048,9 @@ def reset_all():
         run(["systemctl", "try-restart", "systemd-resolved"])   # only if it should run
     if st.get("nm_mac") or st.get("mac_orig") or st.get("panic"):
         run(["systemctl", "restart", "NetworkManager"])
+    if failed:      # never throw away the originals that are still needed
+        log("RESET incomplete — backups kept, run Reset system again. Failed: " + ", ".join(failed))
+        return 1
     try:
         shutil.rmtree(BACKUP_DIR, ignore_errors=True)
         if os.path.exists(STATE_FILE): os.remove(STATE_FILE)
@@ -790,9 +1060,130 @@ def reset_all():
     return 0
 
 
+# --------------------------------------------------------------------------- #
+#  reboot: what lives only in the kernel is re-applied before the network is up
+# --------------------------------------------------------------------------- #
+BOOT_UNIT    = "/etc/systemd/system/hawkopsec-boot.service"
+PROFILE_UNIT = "/etc/systemd/system/hawkopsec-profile.service"
+RUNTIME = ("tor", "app_tor", "firewall", "swap_off", "bluetooth_off", "usb_lock", "panic", "mac_spoofed")
+
+_SECURE = [("harden-sysctl",), ("firewall-on",), ("dns-set", "quad9"), ("ipv6-off",),
+           ("telemetry-off",), ("journald-volatile",)]
+_PUBLIC = _SECURE + [("nm-mac-on",), ("bluetooth-off",)]
+_HARDENED = _PUBLIC + [("machineid-random",), ("hostname-random",), ("swap-off",), ("usb-lock",)]
+_GHOST = _HARDENED + [("tz-utc",), ("webcam-off",), ("tor-on",)]
+PROFILES = {"SECURE": _SECURE, "PUBLIC": _PUBLIC, "HARDENED": _HARDENED, "GHOST": _GHOST,
+            "PARANOID": _HARDENED + [("tz-utc",), ("webcam-off",), ("ramwipe-on",), ("tor-on",)]}
+STEP_FLAG = {"harden-sysctl": "sysctl", "firewall-on": "firewall", "dns-set": "dns",
+             "ipv6-off": "ipv6_off", "telemetry-off": "telemetry",
+             "journald-volatile": "journald_volatile", "nm-mac-on": "nm_mac",
+             "bluetooth-off": "bluetooth_off", "machineid-random": "machineid",
+             "hostname-random": "hostname", "swap-off": "swap_off", "tz-utc": "tz",
+             "webcam-off": "webcam_off", "tor-on": "tor", "ramwipe-on": "ramwipe"}
+
+
+def _expire(st, keys):
+    for k in keys:
+        if st.get(k): st[k] = False
+    for k in ("usb_prev", "mac_spoofed", "mac_orig"): st.pop(k, None)
+
+
+def expire_after_reboot():
+    """Fallback when the boot unit did not run: do not claim protection that is gone.
+    'tor_prev' and the backups stay, so Reset system can still undo the files."""
+    st = load_state()
+    if st.get("boot_id") in (None, boot_id()): return
+    _expire(st, ("tor", "app_tor", "firewall", "swap_off", "usb_lock", "panic"))
+    save_state(st)
+
+
+def boot_apply():
+    """Runs before the network is configured, so Tor mode stays fail-closed."""
+    st = load_state(); rc_all = 0
+    if st.get("tor") or st.get("boot_profile") in ("GHOST", "PARANOID"):
+        rc, o = run(["nft", "-f", "-"], input_text=tor_nft())
+        if rc != 0: log("boot: Tor rules failed: " + o); st["tor"] = False; rc_all = 1
+        elif st.get("tor_prev", {}).get("resolved"):
+            run(["systemctl", "--no-block", "stop", "systemd-resolved"])
+    if st.get("app_tor"):
+        gid = _app_gid()
+        rc, o = run(["nft", "-f", "-"], input_text=app_nft(gid)) if gid is not None else (1, "no group")
+        if rc != 0: log("boot: per-app rules failed: " + o); st["app_tor"] = False; rc_all = 1
+    if st.get("swap_off"): run(["swapoff", "-a"])
+    if st.get("bluetooth_off"): run(["systemctl", "--no-block", "stop", "bluetooth.service"])
+    # USB lock is not re-applied: a keyboard detected late would stay locked out
+    _expire(st, ("usb_lock", "panic"))
+    save_state(st)
+    if st.get("firewall"): rc_all = firewall_on() or rc_all
+    log("boot: active protections re-applied."); return rc_all
+
+
+def boot_profile(name):
+    if name != "off" and name not in PROFILES: log(f"unknown profile {name}"); return 1
+    st = load_state()
+    if name == "off": st.pop("boot_profile", None)
+    else: st["boot_profile"] = name
+    save_state(st)
+    log("Profile at boot: " + name); return 0
+
+
+def boot_run():
+    st = load_state(); name = st.get("boot_profile")
+    if name not in PROFILES: return 0
+    if st.get("mode") != name:
+        if reset_all() != 0: return 1
+        boot_profile(name)
+    failed = []
+    steps = [s for s in PROFILES[name] if s[0] != "usb-lock"]
+    if name != "SECURE":
+        steps[-1:-1] = [("mac-random", i) for i in net_ifaces()]     # before Tor starts
+    for verb, *args in steps:
+        if load_state().get(STEP_FLAG.get(verb, "")): continue
+        if verb == "nm-mac-on" and not os.path.isdir("/etc/NetworkManager"): continue
+        try:
+            if VERBS[verb](*args): failed.append(verb)
+        except Exception as e: failed.append(verb); log(f"boot: {verb}: {e}")
+    if failed: log("boot: profile incomplete, failed: " + ", ".join(failed)); return 1
+    return set_mode(name)
+
+
+def _unit(path, wanted, body):
+    if wanted:
+        if os.path.exists(path):
+            with open(path) as f:
+                if f.read() == body: return
+        write_file(path, body); run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", os.path.basename(path)])
+    elif os.path.exists(path):
+        run(["systemctl", "disable", os.path.basename(path)])
+        os.remove(path); run(["systemctl", "daemon-reload"])
+
+
+def sync_units():
+    """The boot units exist only while there is something to re-apply."""
+    st = load_state()
+    me = "/usr/local/lib/hawkopsec/hawkopsec-helper"
+    if not os.path.exists(me): me = os.path.abspath(sys.argv[0])
+    _unit(BOOT_UNIT, any(st.get(k) for k in RUNTIME) or bool(st.get("boot_profile")),
+          "[Unit]\nDescription=HawkOpsec: re-apply active protections before the network is up\n"
+          "DefaultDependencies=no\nAfter=local-fs.target swap.target\n"
+          "Before=network-pre.target shutdown.target\nWants=network-pre.target\n"
+          "Conflicts=shutdown.target\n\n"
+          f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={me} boot-apply\n\n"
+          "[Install]\nWantedBy=multi-user.target\n")
+    _unit(PROFILE_UNIT, bool(st.get("boot_profile")),
+          "[Unit]\nDescription=HawkOpsec: apply the chosen profile at boot\n"
+          "After=hawkopsec-boot.service network.target\nWants=hawkopsec-boot.service\n\n"
+          f"[Service]\nType=oneshot\nTimeoutStartSec=300\nExecStart={me} boot-run\n\n"
+          "[Install]\nWantedBy=multi-user.target\n")
+
+
 VERBS = {
     "tor-on": tor_on, "tor-off": tor_off,
-    "dns-set": dns_set, "dns-restore": dns_restore,
+    "dns-set": dns_set_verb, "dns-restore": dns_restore_verb,
+    "tor-newnym": tor_newnym, "bridge-set": bridge_set, "bridge-off": bridge_off,
+    "app-tor-on": app_tor_on, "app-tor-off": app_tor_off,
+    "boot-profile": boot_profile, "boot-apply": boot_apply, "boot-run": boot_run,
     "mac-random": mac_random, "mac-restore": mac_restore, "mac-restore-all": mac_restore_all,
     "hostname-random": hostname_random, "hostname-restore": hostname_restore,
     "tz-utc": tz_utc, "tz-restore": tz_restore,
@@ -824,8 +1215,11 @@ def main():
     import fcntl
     lock = open(os.path.join(STATE_DIR, ".lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)          # serialize concurrent helper runs
+    if verb != "boot-apply": expire_after_reboot()
     try:
-        return VERBS[verb](*args) or 0
+        rc = VERBS[verb](*args) or 0
+        sync_units()
+        return rc
     except TypeError as e:
         log(f"bad arguments for {verb}: {e}"); return 2
 

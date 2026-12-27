@@ -4,7 +4,7 @@ import json
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
-    QComboBox, QScrollArea, QFileDialog, QPlainTextEdit,
+    QComboBox, QScrollArea, QFileDialog, QPlainTextEdit, QDialog,
 )
 
 from . import theme as T
@@ -136,7 +136,8 @@ class DashboardPanel(QScrollArea):
             "RAM-only browser", backend.launch_amnesic_browser)))
         bar.addStretch(1)
         bar.addWidget(_btn("Reset system", self._reset))
-        bar.addWidget(_btn("Panic", self._panic, "Danger"))
+        self.panic_btn = _btn("Panic", self._panic, "Danger")
+        bar.addWidget(self.panic_btn)
         lay.addLayout(bar)
 
         lay.addStretch(1)
@@ -154,6 +155,8 @@ class DashboardPanel(QScrollArea):
             self.win.apply_mode("BASELINE", confirm=False)
 
     def _panic(self):
+        if backend.read_state().get("panic"):
+            self.win.run_action("End panic", "panic-clear", force=True); return
         if self.win.confirm(tr("Panic"),
                             tr("Cut all network, kill sensitive apps and drop caches now?")):
             self.win.clear_clipboard(quiet=True)
@@ -163,6 +166,7 @@ class DashboardPanel(QScrollArea):
         self.cells["ip"].set_state(text, color, tooltip)
 
     def refresh(self, st):
+        self.panic_btn.setText(tr("End panic" if st.get("panic") else "Panic"))
         mode = st.get("mode", "BASELINE")
         self.modes.set_active(mode)
         col = MODE_C.get(mode, T.TEXT_MUTED)
@@ -213,6 +217,50 @@ class _DnsControl(QWidget):
         lay.addWidget(_btn("Restore", lambda: self.win.run_action("DNS restore", "dns-restore")))
 
 
+class _AppControl(QWidget):
+    """App picker + start button for per-app Tor."""
+    def __init__(self, win):
+        super().__init__(); self.win = win
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(8)
+        self.combo = QComboBox(); self.combo.setFixedWidth(190)
+        for name, argv in backend.list_apps(): self.combo.addItem(name, argv)
+        lay.addWidget(self.combo)
+        self.btn = _btn("Start", self._start); lay.addWidget(self.btn)
+
+    def _start(self):
+        argv = self.combo.currentData()
+        if argv: self.win.run_callable("Start through Tor", lambda: backend.launch_app_tor(argv))
+
+
+class BridgeDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win); self.win = win
+        self.setWindowTitle(tr("Tor bridges")); self.setMinimumWidth(620)
+        self.setStyleSheet(f"QDialog{{background:{T.SURFACE_1};}}")
+        lay = QVBoxLayout(self); lay.setContentsMargins(22, 20, 22, 18); lay.setSpacing(12)
+        hint = QLabel(tr("Paste one bridge per line (obfs4 or plain). Get bridges from "
+                         "bridges.torproject.org or the Telegram bot @GetBridgesBot."))
+        hint.setObjectName("RowDesc"); hint.setWordWrap(True); lay.addWidget(hint)
+        self.edit = QPlainTextEdit(); self.edit.setMinimumHeight(130)
+        self.edit.setPlaceholderText("obfs4 192.0.2.10:443 FINGERPRINT cert=... iat-mode=0")
+        self.edit.setStyleSheet(
+            f"QPlainTextEdit{{background:{T.BG};border:1px solid {T.HAIRLINE_HI};color:{T.TEXT};"
+            f"font-family:{T.MONO};font-size:12px;padding:8px;}}")
+        lay.addWidget(self.edit)
+        bar = QHBoxLayout(); bar.setSpacing(8)
+        bar.addWidget(_btn("Remove bridges", self._off)); bar.addStretch(1)
+        bar.addWidget(_btn("Cancel", self.reject)); bar.addWidget(_btn("Save", self._save, "Primary"))
+        lay.addLayout(bar)
+
+    def _save(self):
+        lines = [ln.strip() for ln in self.edit.toPlainText().splitlines() if ln.strip()]
+        if lines:
+            self.win.run_action("Tor bridges", "bridge-set", *lines); self.accept()
+
+    def _off(self):
+        self.win.run_action("Tor bridges", "bridge-off"); self.accept()
+
+
 class NetworkPanel(QScrollArea):
     def __init__(self, win):
         super().__init__(); self.win = win
@@ -227,6 +275,35 @@ class NetworkPanel(QScrollArea):
             lambda on: self.win.run_action("Tor", "tor-on" if on else "tor-off",
                                            then_check_ip=on))
         lay.addWidget(self.row_tor)
+
+        self.newnym = _btn("New circuit", lambda: self.win.run_action(
+            "New Tor circuit", "tor-newnym", then_check_ip=True))
+        lay.addWidget(SettingRow("New Tor circuit",
+            "Get a new exit IP without turning Tor off. Open connections keep the old one.",
+            control=self.newnym))
+
+        self.bridge_btn = _btn("Set up", lambda: BridgeDialog(self.win).exec())
+        lay.addWidget(SettingRow("Tor bridges",
+            "Connect to Tor on networks that block it, using obfs4 bridges.",
+            control=self.bridge_btn))
+
+        self.row_app = SettingRow("Per-app Tor",
+            "Send only the apps you pick through Tor; the rest of the system stays direct. "
+            "Turning it off closes those apps.", control="toggle")
+        self.row_app.toggled.connect(
+            lambda on: self.win.run_action("Per-app Tor", "app-tor-on" if on else "app-tor-off"))
+        lay.addWidget(self.row_app)
+        self.apps = _AppControl(win)
+        lay.addWidget(SettingRow("Start an app through Tor",
+            "Browsers open with a clean temporary profile. If Tor drops, the app loses its "
+            "connection instead of leaking.", control=self.apps))
+
+        self.row_watch = SettingRow("Leak watchdog",
+            "Checks once a minute while Tor routing is on, even with this window closed, and "
+            "sends a desktop notification if something leaks.", control="toggle")
+        self.row_watch.toggled.connect(
+            lambda on: self.win.run_callable("Leak watchdog", lambda: backend.watch_set(on)))
+        lay.addWidget(self.row_watch)
 
         lay.addWidget(SettingRow("DNS-over-TLS",
             "Encrypt DNS via systemd-resolved (ignored while Tor routing is on).",
@@ -262,6 +339,11 @@ class NetworkPanel(QScrollArea):
 
     def refresh(self, st):
         self.row_tor.set_checked(bool(st.get("tor")))
+        self.newnym.setEnabled(bool(st.get("tor") or st.get("app_tor")))
+        self.bridge_btn.setText(tr("Edit" if st.get("bridges") else "Set up"))
+        self.row_app.set_checked(bool(st.get("app_tor")))
+        self.apps.btn.setEnabled(bool(st.get("app_tor")))
+        self.row_watch.set_checked(backend.watch_enabled())
         self.row_fw.set_checked(bool(st.get("firewall")))
         self.row_v6.set_checked(backend.ipv6_disabled())
 
@@ -367,10 +449,25 @@ class HardeningPanel(QScrollArea):
         add("ramwipe", "ramwipe-on", "ramwipe-off", "RAM wipe on shutdown",
             "Drop caches, swapoff and wipe memory at shutdown (cold-boot mitigation).")
 
+        self.row_boot = SettingRow("Apply the active profile at boot",
+            "The profile selected on the Overview page is set up again on every start. "
+            "USB lockdown is left out so a keyboard cannot be locked out.",
+            control="toggle")
+        self.row_boot.toggled.connect(self._boot)
+        lay.addWidget(self.row_boot)
+
         lay.addStretch(1)
         _scroll(self, body)
 
+    def _boot(self, on):
+        mode = backend.read_state().get("mode", "BASELINE")
+        if on and mode == "BASELINE":
+            self.win.log(tr("Pick a profile on the Overview page first."), "warn")
+            self.win.refresh_now(force=True); return
+        self.win.run_action("Profile at boot", "boot-profile", mode if on else "off")
+
     def refresh(self, st):
+        self.row_boot.set_checked(bool(st.get("boot_profile")))
         for key, r in self.rows.items():
             r.set_checked(bool(st.get(key)))
 
@@ -578,6 +675,10 @@ class TracesPanel(QScrollArea):
             self.win.run_callable("Clean browser traces", backend.clean_browser_traces)
 
     def _clean_user(self):
+        if not self.win.confirm(tr("Clean user traces"),
+                tr("Delete shell history, recent files, thumbnails and empty the trash? "
+                   "This cannot be undone.")):
+            return
         def job():
             c = backend.clean_user_traces()
             return 0, "cleaned: " + (", ".join(c) if c else "nothing")

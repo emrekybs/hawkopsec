@@ -53,14 +53,25 @@ def mode_sequence(name):
                          ("Swap off", "swap-off"), ("USB lockdown", "usb-lock")]
     GHOST    = HARDENED + [("Timezone UTC", "tz-utc"), ("Disable webcam", "webcam-off"),
                            ("Tor routing", "tor-on")]
-    PARANOID = GHOST + [("RAM wipe", "ramwipe-on")]
+    PARANOID = GHOST[:-1] + [("RAM wipe", "ramwipe-on"), GHOST[-1]]
     table = {"BASELINE": [], "SECURE": SECURE, "PUBLIC": PUBLIC,
              "HARDENED": HARDENED, "GHOST": GHOST, "PARANOID": PARANOID}
     seq = list(table[name])
     if name in ("PUBLIC", "HARDENED", "GHOST", "PARANOID"):
         for i in backend.interfaces():
-            seq.append((f"MAC {i['name']}", "mac-random", i["name"]))
+            # before Tor starts: changing the MAC drops the link for a moment
+            mac = (f"MAC {i['name']}", "mac-random", i["name"])
+            seq.insert(len(seq) - 1 if seq[-1][1] == "tor-on" else len(seq), mac)
+    if not os.path.isdir("/etc/NetworkManager"):
+        seq = [s for s in seq if s[1] != "nm-mac-on"]
+    if seq and seq[-1][1] == "tor-on" and not _has_resolved():
+        seq = [s for s in seq if s[1] != "dns-set"]      # DNS goes through Tor anyway
     return seq
+
+
+def _has_resolved():
+    return any(os.path.exists(d + "/systemd/system/systemd-resolved.service")
+               for d in ("/usr/lib", "/lib", "/etc"))
 
 
 class _Signals(QObject):
@@ -109,15 +120,27 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self.refresh_now); self.timer.start()
         if not backend.system_integrated():
             QTimer.singleShot(400, self._offer_setup)
+        elif backend.helper_outdated():
+            QTimer.singleShot(400, self._offer_update)
 
     # -- first run (pip install) ------------------------------------------ #
     def _offer_setup(self):
         self.log(tr("System helper not installed — privileged actions are disabled."), "warn")
         if not self.confirm(tr("Finish installation"),
                 tr("HawkOpsec needs to install its root helper, polkit policy and menu "
-                   "entry once (same as: sudo hawkopsec-setup). Do it now?")):
+                   "entry once (same as: hawkopsec-setup). Do it now?")):
             return
-        launcher = shutil.which("hawkopsec") or ""
+        self._run_setup()
+
+    def _offer_update(self):
+        self.log(tr("The system helper is older than this version — new fixes are not active yet."), "warn")
+        if self.confirm(tr("Update system helper"),
+                tr("This version ships a newer system helper. Update it now?")):
+            self._run_setup()
+
+    def _run_setup(self):
+        launcher = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "hawkopsec")
+        if not os.path.exists(launcher): launcher = shutil.which("hawkopsec") or ""
         self._dispatch("System setup", lambda: backend.run_setup(launcher))
 
     def clear_clipboard(self, quiet=False):
@@ -264,7 +287,7 @@ class MainWindow(QMainWindow):
             if tail.startswith("[") and "] " in tail[:12]:
                 tail = tail.split("] ", 1)[1]          # drop helper's own timestamp
             self.log((f"✓ {tr(label)}" if rc == 0 else f"✗ {tr(label)}")
-                     + (f" — {tail}" if tail else ""), "ok" if rc == 0 else "err")
+                     + (f" — {tr(tail)}" if tail else ""), "ok" if rc == 0 else "err")
         self.refresh_now()
         if on_done: on_done(rc, out)
 
@@ -322,6 +345,8 @@ class MainWindow(QMainWindow):
         seq = [("Baseline reset", "reset-all")]
         seq += mode_sequence(name)
         seq.append(("Mode", "set-mode", name))
+        if backend.read_state().get("boot_profile") and name != "BASELINE":
+            seq.append(("Profile at boot", "boot-profile", name))   # the reset cleared it
         self.log(tr("Applying profile: {m}").format(m=mode_label(name)), "info")
         self.run_sequence(seq, on_complete=self.check_ip)
 

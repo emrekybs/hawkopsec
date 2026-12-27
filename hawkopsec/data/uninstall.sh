@@ -19,7 +19,9 @@ for H in /usr/local/lib/hawkopsec/hawkopsec-helper; do
 done
 # drop the shutdown RAM-wipe unit if it is still around
 systemctl disable hawkopsec-ramwipe.service >/dev/null 2>&1 || true
+systemctl disable hawkopsec-boot.service hawkopsec-profile.service >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/hawkopsec-ramwipe.service
+rm -f /etc/systemd/system/hawkopsec-boot.service /etc/systemd/system/hawkopsec-profile.service
 rm -f /etc/modprobe.d/hawkopsec-webcam.conf
 systemctl daemon-reload >/dev/null 2>&1 || true
 
@@ -50,6 +52,8 @@ U="${SUDO_USER:-}"
 [ -z "$U" ] && [ -n "${PKEXEC_UID:-}" ] && U="$(getent passwd "${PKEXEC_UID}" | cut -d: -f1)"
 if [ -n "$U" ]; then
     HOMEDIR="$(getent passwd "$U" | cut -d: -f6)"
+    [ -n "$HOMEDIR" ] && rm -f "$HOMEDIR/.config/systemd/user/hawkopsec-watch.service" \
+        "$HOMEDIR/.config/systemd/user/default.target.wants/hawkopsec-watch.service" 2>/dev/null || true
     [ -n "$HOMEDIR" ] && rm -rf "$HOMEDIR/.config/hawkopsec" 2>/dev/null || true
 fi
 rm -rf /root/.config/hawkopsec 2>/dev/null || true

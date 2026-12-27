@@ -48,11 +48,21 @@ def system_integrated() -> bool:
     return bool(helper_path())
 
 
+def helper_outdated() -> bool:
+    """pip/pipx upgrades only replace this package; the root-owned helper in
+    /usr/local stays old until the setup step runs again."""
+    try:
+        with open(SYSTEM_HELPER, "rb") as a, open(_LOCAL, "rb") as c:
+            return a.read() != c.read()
+    except OSError:
+        return False          # not installed, or a compiled build without the script
+
+
 def run_priv(verb: str, *args) -> tuple[int, str]:
     """Run a privileged verb through pkexec. Blocking — call from a worker."""
     h = helper_path()
     if not h:
-        return 1, ("system helper not installed — run: sudo hawkopsec-setup "
+        return 1, ("system helper not installed — run: hawkopsec-setup "
                    "(or accept the setup prompt at start-up)")
     cmd = ["pkexec", h, verb, *[str(a) for a in args]]
     try:
@@ -73,7 +83,7 @@ def run_setup(launcher: str) -> tuple[int, str]:
         p = subprocess.run(cmd, capture_output=True, text=True)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except FileNotFoundError:
-        return 127, "pkexec not found — run: sudo hawkopsec-setup"
+        return 127, "pkexec not found — run: hawkopsec-setup"
 
 
 # --------------------------------------------------------------------------- #
@@ -88,12 +98,26 @@ def run_pkexec(path) -> tuple[int, str]:
         return 127, "pkexec not found"
 
 
+def _boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 def read_state() -> dict:
     try:
         with open(STATE_FILE) as f:
-            return json.load(f)
+            st = json.load(f)
     except (OSError, json.JSONDecodeError):
         return {}
+    if st.get("boot_id") not in (None, _boot_id()):
+        # written before the last reboot and not re-applied since: these live in
+        # the kernel only, so never show them as active
+        for k in ("tor", "app_tor", "firewall", "swap_off", "usb_lock", "panic", "mac_spoofed"):
+            st.pop(k, None)
+    return st
 
 
 _VIRT = ("lo", "docker", "veth", "br-", "virbr", "vmnet", "vboxnet", "tun", "tap",
@@ -580,7 +604,7 @@ def clean_browser_traces() -> tuple[int, str]:
         for f in ("cookies.sqlite", "cookies.sqlite-wal", "formhistory.sqlite",
                   "webappsstore.sqlite", "sessionstore.jsonlz4", "sessionstore-backups",
                   "storage/default", "storage/temporary", "cache2", "thumbnails",
-                  "favicons.sqlite", "favicons.sqlite-wal", "places.sqlite-wal",
+                  "favicons.sqlite", "favicons.sqlite-wal",
                   "SiteSecurityServiceState.bin", "content-prefs.sqlite",
                   "datareporting", "crashes", "minidumps", "downloads.json"):
             _rm(os.path.join(prof, f))
@@ -635,6 +659,134 @@ def clear_clipboard() -> tuple[int, str]:
             done.append("x11")
     # the GUI additionally clears Qt's clipboard on the main thread
     return 0, "clipboard cleared" + (f" ({', '.join(done)})" if done else "")
+
+
+# --------------------------------------------------------------------------- #
+#  per-app Tor
+# --------------------------------------------------------------------------- #
+APP_GROUP = "hawkopsec-tor"
+_NO_APP_TOR = {"gnome-terminal", "hawkopsec", "pkexec", "sudo", "sh", "bash", "env"}
+_CHROMIUMS = ("chrome", "chromium", "brave", "vivaldi", "msedge", "opera")
+
+
+def list_apps() -> list[tuple[str, list[str]]]:
+    """(name, argv) of installed desktop apps that can be started through Tor."""
+    import configparser, glob, shlex
+    out = {}
+    for d in ("/usr/share/applications", os.path.expanduser("~/.local/share/applications")):
+        for f in glob.glob(os.path.join(d, "*.desktop")):
+            cp = configparser.RawConfigParser(strict=False, interpolation=None)
+            try:
+                cp.read(f, encoding="utf-8")
+                e = cp["Desktop Entry"]
+                argv = [a for a in shlex.split(e.get("Exec", "")) if not a.startswith("%")]
+            except (configparser.Error, KeyError, ValueError, OSError):
+                continue
+            if not argv or e.get("NoDisplay", "") == "true" or e.get("Terminal", "") == "true":
+                continue
+            exe = shutil.which(argv[0])
+            # snaps switch groups on their own, so the rules could not hold them
+            if not exe or os.path.basename(argv[0]) in _NO_APP_TOR or "/snap" in os.path.realpath(exe):
+                continue
+            cats = e.get("Categories", "").split(";")
+            if "flatpak" in os.path.basename(argv[0]) or "Settings" in cats:
+                continue
+            out[e.get("Name", argv[0])] = ("Network" not in cats, argv)
+    # internet apps first, then the rest alphabetically
+    return [(n, v[1]) for n, v in sorted(out.items(), key=lambda x: (x[1][0], x[0].lower()))]
+
+
+def _is_running(names) -> bool:
+    import glob
+    for c in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            if open(c).read().strip() in names:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def launch_app_tor(argv) -> tuple[int, str]:
+    """Start one program inside the Tor-only group. The nft rules, not the
+    program, decide where its traffic goes: Tor or nowhere."""
+    import grp, shlex
+    if not read_state().get("app_tor"):
+        return 1, "Turn on per-app Tor first."
+    try:
+        gid = grp.getgrnam(APP_GROUP).gr_gid
+    except KeyError:
+        return 1, "Turn on per-app Tor first."
+    argv, base = list(argv), os.path.basename(argv[0])
+    prof = None
+    if "firefox" in base or "librewolf" in base:
+        prof = tempfile.mkdtemp(prefix="hawkopsec-tor-")
+        with open(os.path.join(prof, "user.js"), "w") as f:
+            f.write(FF_PREFS)
+        argv += ["--no-remote", "--new-instance", "--profile", prof]
+    elif any(c in base for c in _CHROMIUMS):
+        prof = tempfile.mkdtemp(prefix="hawkopsec-tor-")
+        argv += [f"--user-data-dir={prof}", "--no-first-run"]
+    elif _is_running({base[:15], os.path.basename(os.path.realpath(shutil.which(argv[0]) or base))[:15]}):
+        # a second start would just hand over to the instance outside the group
+        return 1, "This app is already running — close it first."
+    try:
+        proc = subprocess.Popen(["sg", APP_GROUP, "-c", "exec " + shlex.join(argv)],
+                                start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return 1, f"could not start: {e}"
+
+    def _reap():
+        proc.wait()
+        if prof: shutil.rmtree(prof, ignore_errors=True)
+    threading.Thread(target=_reap, daemon=True).start()
+    time.sleep(2)
+    r = subprocess.run(["pgrep", "-G", str(gid)], capture_output=True)
+    if r.returncode != 0:
+        return 1, "The app did not stay in the Tor group — it is NOT protected."
+    return 0, f"{base} -> Tor"
+
+
+# --------------------------------------------------------------------------- #
+#  leak watchdog (systemd user service, runs without the GUI)
+# --------------------------------------------------------------------------- #
+WATCH_UNIT = os.path.expanduser("~/.config/systemd/user/hawkopsec-watch.service")
+
+
+def watch_enabled() -> bool:
+    return os.path.exists(WATCH_UNIT)
+
+
+def watch_set(on: bool) -> tuple[int, str]:
+    sc = ["systemctl", "--user"]
+    name = os.path.basename(WATCH_UNIT)
+    if not on:
+        subprocess.run(sc + ["disable", "--now", name], capture_output=True)
+        if os.path.exists(WATCH_UNIT): os.remove(WATCH_UNIT)
+        subprocess.run(sc + ["daemon-reload"], capture_output=True)
+        return 0, "Leak watchdog is off."
+    if "python" not in os.path.basename(sys.executable or ""):
+        return 1, "The watchdog needs the pipx or source install."
+    os.makedirs(os.path.dirname(WATCH_UNIT), exist_ok=True)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(WATCH_UNIT, "w") as f:
+        f.write("[Unit]\nDescription=HawkOpsec leak watchdog\n\n[Service]\n"
+                f'Environment="PYTHONPATH={root}"\n'
+                f'ExecStart="{sys.executable}" -m hawkopsec.leaktest --watch\n'
+                "Restart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n")
+    subprocess.run(sc + ["daemon-reload"], capture_output=True)
+    r = subprocess.run(sc + ["enable", "--now", name], capture_output=True, text=True)
+    if r.returncode != 0:
+        os.remove(WATCH_UNIT)
+        return 1, (r.stderr or "").strip() or "systemctl --user failed"
+    return 0, "Leak watchdog is on."
+
+
+def notify(title: str, text: str):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-u", "critical", "-a", "HawkOpsec", "-i", "hawkopsec",
+                        title, text], capture_output=True)
 
 
 def strip_metadata(paths) -> tuple[int, str]:

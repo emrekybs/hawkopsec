@@ -394,8 +394,18 @@ def check_onion_dns(state):
         return _c("onion", "leak", ".onion resolution", WARN,
                   ".onion names do not resolve through Tor: {err}", err=backend.explain_error(e))
     if ip.startswith("10.") and 192 <= int(ip.split(".")[1]) <= 255:
+        # TransPort accepts every connection, so only an actual reply proves it works
+        try:
+            with socket.create_connection((ip, 80), 30) as s:
+                s.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                ok = bool(s.recv(16))
+        except OSError:
+            ok = False
+        if not ok:
+            return _c("onion", "leak", ".onion resolution", WARN,
+                      ".onion names are mapped ({ip}) but the test site did not answer.", ip=ip)
         return _c("onion", "leak", ".onion resolution", PASS,
-                  ".onion names are mapped by Tor ({ip}).", ip=ip)
+                  ".onion sites are reachable through Tor ({ip}).", ip=ip)
     return _c("onion", "leak", ".onion resolution", FAIL,
               ".onion resolved outside Tor's virtual range ({ip}).", ip=ip)
 
@@ -671,6 +681,30 @@ def check_vpn():
 
 
 # --------------------------------------------------------------------------- #
+def check_resolver(state):
+    rs = backend.resolvers()
+    if state.get("tor") and rs != ["127.0.0.1"]:
+        return _c("resolver", "leak", "DNS", FAIL,
+                  "Tor mode is on but the system resolver was changed to {rs}.", rs=", ".join(rs) or "?")
+    return _c("resolver", "leak", "DNS", PASS, "")
+
+
+def watch_once(full=True) -> list:
+    """Problems found while Tor routing is on (empty list = all good). Kept
+    light: the exit-IP lookup only runs when full is set."""
+    st = backend.read_state()
+    if not st.get("tor"):
+        return []
+    checks = [check_tor_service(st), check_udp_leak(st), check_resolver(st)]
+    if full:
+        ip = backend.ip_check(retries=1, wait=False)
+        if "error" not in ip:          # a slow circuit is not a leak
+            checks.append(check_exit_ip(st, ip))
+    if not backend.read_state().get("tor"):     # switched off while we were testing
+        return []
+    return [c for c in checks if c["status"] == FAIL]
+
+
 def run_all() -> dict:
     st = backend.read_state()
     ipres = backend.ip_check(retries=2, wait=True)

@@ -7,8 +7,10 @@ helper must NOT be run from there: a user-writable file executed as root is a
 privilege-escalation hole. This command copies the helper to a root-owned
 location and installs the polkit policy, menu entry, icons and uninstaller.
 
-    sudo hawkopsec-setup              # install / update system integration
-    sudo hawkopsec-setup --remove     # revert all changes + remove integration
+    hawkopsec-setup              # install / update system integration
+    hawkopsec-setup --remove     # revert all changes + remove integration
+
+Run it as your normal user: it asks for the password itself.
 
 The GUI also offers to run it on first start (via pkexec). This file has no
 package-relative imports on purpose so it can be executed directly by path
@@ -88,6 +90,21 @@ def remove():
     print("[i] Python package itself: pip uninstall hawkopsec")
 
 
+def _elevate(args):
+    """Re-run this file as root: polkit dialog on a desktop, sudo on a terminal."""
+    launcher = args.exec_path or os.path.join(
+        os.path.dirname(os.path.abspath(sys.argv[0])), "hawkopsec")
+    cmd = [sys.executable, os.path.abspath(__file__), "--src", os.path.abspath(args.src)]
+    if args.remove: cmd.append("--remove")
+    elif os.path.exists(launcher): cmd += ["--exec", launcher]
+    gui = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    for tool in (("pkexec", "sudo") if gui else ("sudo", "pkexec")):
+        if shutil.which(tool):
+            return subprocess.run([tool] + cmd).returncode
+    print("Neither pkexec nor sudo was found.", file=sys.stderr)
+    return 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="hawkopsec-setup",
                                  description="Install HawkOpsec's root helper, polkit policy and menu entry.")
@@ -97,9 +114,7 @@ def main(argv=None):
     ap.add_argument("--src", default=PKG, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if os.geteuid() != 0:
-        me = shutil.which("hawkopsec-setup") or sys.argv[0]
-        print(f"Run as root:  sudo {me}" + (" --remove" if args.remove else ""), file=sys.stderr)
-        return 1
+        return _elevate(args)
     if args.remove:
         remove(); return 0
     exec_path = args.exec_path

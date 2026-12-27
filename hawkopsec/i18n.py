@@ -205,7 +205,9 @@ TR = {
     "Only tested in Tor mode — resolving .onion without Tor leaks it to your ISP.":
         "Sadece Tor modunda test edilir — Tor olmadan .onion çözümlemek adresi sağlayıcına sızdırır.",
     ".onion names do not resolve through Tor: {err}": ".onion adresleri Tor üzerinden çözümlenmiyor: {err}",
-    ".onion names are mapped by Tor ({ip}).": ".onion adresleri Tor tarafından eşleniyor ({ip}).",
+    ".onion sites are reachable through Tor ({ip}).": ".onion sitelerine Tor üzerinden ulaşılıyor ({ip}).",
+    ".onion names are mapped ({ip}) but the test site did not answer.":
+        ".onion adresleri eşleniyor ({ip}) ama test sitesi yanıt vermedi.",
     ".onion resolved outside Tor's virtual range ({ip}).": ".onion, Tor'un sanal aralığı dışında çözümlendi ({ip}).",
     "tor.service running, SOCKS 127.0.0.1:9050 open.": "tor.service çalışıyor, SOCKS 127.0.0.1:9050 açık.",
     "Tor mode is on but the Tor service is not answering.": "Tor modu açık ama Tor servisi yanıt vermiyor.",
@@ -296,7 +298,7 @@ TR = {
         "Kaldırılıyor — değişiklikler geri alınıyor, dosyalar siliniyor …",
 
     # ---- browser / traces (v2) -------------------------------------------
-    "Browser": "Tarayıcı", "System": "Sistem", "Open": "Aç",
+    "Browser": "Tarayıcı", "Open": "Aç",
     "RAM browser": "RAM tarayıcı", "RAM-only browser": "Sadece RAM'de çalışan tarayıcı",
     "Firefox with a throw-away profile in memory: history, cookies, cache and sessions never touch the disk and the profile is deleted on close.":
         "Bellekte geçici bir profille Firefox: geçmiş, çerez, önbellek ve oturumlar diske hiç yazılmaz; kapatınca profil silinir.",
@@ -324,8 +326,8 @@ TR = {
     "System helper not installed — privileged actions are disabled.":
         "Sistem yardımcısı kurulu değil — yetki gerektiren işlemler kapalı.",
     "Finish installation": "Kurulumu tamamla",
-    "HawkOpsec needs to install its root helper, polkit policy and menu entry once (same as: sudo hawkopsec-setup). Do it now?":
-        "HawkOpsec'in bir kereye mahsus root yardımcısını, polkit kuralını ve menü kaydını kurması gerekiyor (sudo hawkopsec-setup ile aynı). Şimdi kurulsun mu?",
+    "HawkOpsec needs to install its root helper, polkit policy and menu entry once (same as: hawkopsec-setup). Do it now?":
+        "HawkOpsec'in bir kereye mahsus root yardımcısını, polkit kuralını ve menü kaydını kurması gerekiyor (hawkopsec-setup ile aynı). Şimdi kurulsun mu?",
     "System setup": "Sistem kurulumu",
 
     # ---- WebRTC / STUN + CLI (v2.1) --------------------------------------
@@ -354,6 +356,68 @@ TR = {
     "Profile stopped: a step failed. Nothing else was applied — use Reset system to undo the finished steps.":
         "Profil durduruldu: bir adım başarısız oldu. Sonraki adımlar uygulanmadı — tamamlananları geri almak için “Sistemi sıfırla”yı kullan.",
     "No leaks found.": "Sızıntı bulunmadı.", "{n} leak(s) found.": "{n} sızıntı bulundu.",
+
+    # ---- v2.2 -------------------------------------------------------------
+    "New Tor circuit": "Yeni Tor devresi", "New circuit": "Devreyi yenile",
+    "Get a new exit IP without turning Tor off. Open connections keep the old one.":
+        "Tor'u kapatmadan yeni bir çıkış IP'si alır. Açık bağlantılar eskisini kullanmaya devam eder.",
+    "New Tor circuit requested.": "Yeni Tor devresi istendi.",
+    "Tor routing is off.": "Tor yönlendirme kapalı.",
+    "Tor bridges": "Tor köprüleri", "Set up": "Ayarla", "Edit": "Düzenle",
+    "Save": "Kaydet", "Cancel": "Vazgeç", "Remove bridges": "Köprüleri kaldır",
+    "Connect to Tor on networks that block it, using obfs4 bridges.":
+        "Tor'un engellendiği ağlarda obfs4 köprüleriyle Tor'a bağlanır.",
+    "Paste one bridge per line (obfs4 or plain). Get bridges from bridges.torproject.org or the Telegram bot @GetBridgesBot.":
+        "Her satıra bir köprü yapıştır (obfs4 veya düz). Köprüleri bridges.torproject.org adresinden ya da Telegram'daki @GetBridgesBot botundan alabilirsin.",
+    "Tor bridges saved.": "Tor köprüleri kaydedildi.", "Tor bridges removed.": "Tor köprüleri kaldırıldı.",
+    "Invalid bridge line — only obfs4 and plain bridges are supported.":
+        "Geçersiz köprü satırı — sadece obfs4 ve düz köprüler desteklenir.",
+    "obfs4proxy is not installed (apt install obfs4proxy).":
+        "obfs4proxy kurulu değil (apt install obfs4proxy).",
+    "ERROR: Tor did not come up with this configuration.": "HATA: Tor bu yapılandırmayla başlamadı.",
+    "Per-app Tor": "Uygulama başına Tor", "Start": "Başlat",
+    "Start through Tor": "Tor üzerinden başlat",
+    "Send only the apps you pick through Tor; the rest of the system stays direct. Turning it off closes those apps.":
+        "Sadece seçtiğin uygulamaları Tor'dan geçirir; sistemin kalanı doğrudan bağlanır. Kapatınca o uygulamalar da kapanır.",
+    "Start an app through Tor": "Bir uygulamayı Tor üzerinden başlat",
+    "Browsers open with a clean temporary profile. If Tor drops, the app loses its connection instead of leaking.":
+        "Tarayıcılar temiz, geçici bir profille açılır. Tor koparsa uygulama sızdırmaz, bağlantısı kesilir.",
+    "Per-app Tor is ready.": "Uygulama başına Tor hazır.",
+    "Per-app Tor is off; apps started with it were closed.":
+        "Uygulama başına Tor kapandı; onunla başlatılan uygulamalar kapatıldı.",
+    "Per-app Tor is not safe here: DNS goes through nss-resolve and would leak. Use system-wide Tor routing.":
+        "Bu sistemde uygulama başına Tor güvenli değil: DNS, nss-resolve üzerinden gidip sızar. Sistem geneli Tor yönlendirmeyi kullan.",
+    "Turn on per-app Tor first.": "Önce uygulama başına Tor'u aç.",
+    "This app is already running — close it first.": "Bu uygulama zaten çalışıyor — önce kapat.",
+    "The app did not stay in the Tor group — it is NOT protected.":
+        "Uygulama Tor grubunda kalmadı — KORUNMUYOR.",
+    "Leak watchdog": "Sızıntı bekçisi",
+    "Checks once a minute while Tor routing is on, even with this window closed, and sends a desktop notification if something leaks.":
+        "Tor yönlendirme açıkken, bu pencere kapalı olsa bile dakikada bir kontrol eder; sızıntı olursa masaüstü bildirimi gönderir.",
+    "Leak watchdog is on.": "Sızıntı bekçisi açık.", "Leak watchdog is off.": "Sızıntı bekçisi kapalı.",
+    "The watchdog needs the pipx or source install.": "Bekçi için pipx veya kaynak kurulumu gerekir.",
+    "Leak detected": "Sızıntı algılandı",
+    "The leak is gone — Tor routing works again.": "Sızıntı giderildi — Tor yönlendirme yeniden çalışıyor.",
+    "Tor mode is on but the system resolver was changed to {rs}.":
+        "Tor modu açık ama sistemin DNS sunucusu {rs} olarak değişmiş.",
+    "Apply the active profile at boot": "Etkin profili açılışta uygula",
+    "The profile selected on the Overview page is set up again on every start. USB lockdown is left out so a keyboard cannot be locked out.":
+        "Genel Durum sayfasında seçili profil her açılışta yeniden kurulur. Klavye kilitlenmesin diye USB kilidi buna dahil değildir.",
+    "Pick a profile on the Overview page first.": "Önce Genel Durum sayfasından bir profil seç.",
+    "Profile at boot": "Açılışta profil",
+    "End panic": "Paniği bitir",
+    "Tor routing is on — DNS already goes through Tor. Turn Tor off first.":
+        "Tor yönlendirme açık — DNS zaten Tor'dan geçiyor. Önce Tor'u kapat.",
+    "webcam disabled (uvcvideo unloaded + blocked).": "kamera kapatıldı (sürücü kaldırıldı ve engellendi).",
+    "Only caches and swap are cleared at shutdown — install 'secure-delete' (sdmem) to wipe RAM.":
+        "Kapanışta sadece önbellek ve swap temizlenir — RAM'i silmek için 'secure-delete' (sdmem) kur.",
+    "The system helper is older than this version — new fixes are not active yet.":
+        "Sistem yardımcısı bu sürümden eski — yeni düzeltmeler henüz etkin değil.",
+    "Update system helper": "Sistem yardımcısını güncelle",
+    "This version ships a newer system helper. Update it now?":
+        "Bu sürüm daha yeni bir sistem yardımcısıyla geliyor. Şimdi güncellensin mi?",
+    "Delete shell history, recent files, thumbnails and empty the trash? This cannot be undone.":
+        "Komut geçmişi, son dosyalar ve küçük resimler silinsin, çöp kutusu boşaltılsın mı? Bu işlem geri alınamaz.",
 }
 
 
