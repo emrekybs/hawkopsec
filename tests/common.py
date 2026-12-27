@@ -27,6 +27,10 @@ def load_helper(sandbox=True):
         return 0, ""
     m.run = run; m.log = m.lines.append
     m.net_ifaces = lambda: []
+
+    # safety net for paths written inline (e.g. /etc/default/apport on Ubuntu)
+    def boxed(fn): return lambda p, *a: fn(p if p.startswith(d) else d + p, *a)
+    for n in ("write_file", "backup_file", "restore_file"): setattr(m, n, boxed(getattr(m, n)))
     m.ensure_dirs()
     return m
 
