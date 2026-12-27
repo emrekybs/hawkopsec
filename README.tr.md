@@ -69,6 +69,8 @@ Her mod bir öncekinin üzerine eklenir. Mod değiştirince sistem önce sıfır
 
 ## Araçlar
 
+<p align="center"><img src="https://raw.githubusercontent.com/emrekybs/hawkopsec/main/docs/network.tr.png" alt="Ağ sayfası" width="850"></p>
+
 - **Yeni Tor devresi:** Tor'u kapatmadan yeni bir çıkış IP'si alır.
 - **Tor köprüleri:** Tor'un engellendiği ağlarda bağlanmanı sağlar (obfs4 ve düz köprüler).
 - **Uygulama başına Tor:** Yalnızca seçtiğin uygulamalar Tor kullanır. Tor koparsa bağlantıları kesilir.

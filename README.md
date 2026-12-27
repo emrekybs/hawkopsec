@@ -70,6 +70,8 @@ Tor hides your IP address, not who you are: accounts you log in to still know yo
 
 ## Tools
 
+<p align="center"><img src="https://raw.githubusercontent.com/emrekybs/hawkopsec/main/docs/network.png" alt="Network page" width="850"></p>
+
 - **New circuit**: a new exit IP without turning Tor off.
 - **Tor bridges**: connect where Tor is blocked (obfs4 and plain bridges).
 - **Per-app Tor**: only the apps you pick use Tor; if Tor drops they lose the connection.
